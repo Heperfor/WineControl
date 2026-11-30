@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   Grape,
   RefreshCw,
   Settings,
+  Upload,
   X,
 } from 'lucide-react';
 import { useWinery } from '../context/WineryContext';
@@ -54,6 +55,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     bodegaConfig,
     updateBodegaConfig,
     exportDatabaseJSON,
+    importDatabaseJSON,
     syncStatus,
     hasPendingSync,
     lastSyncAt,
@@ -74,6 +76,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [tempConfig, setTempConfig] = useState<BodegaConfig>(bodegaConfig);
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleOpenConfig = () => {
     setTempConfig(bodegaConfig);
@@ -99,6 +102,34 @@ export const Navbar: React.FC<NavbarProps> = ({
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     setStatusMessage({ type: 'ok', text: 'Copia de seguridad JSON descargada.' });
+  };
+
+  const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const res = importDatabaseJSON(text);
+      if (res.ok) {
+        setStatusMessage({
+          type: 'ok',
+          text: isSupabaseReady
+            ? 'Copia de seguridad restaurada y enviándose a Supabase.'
+            : 'Copia de seguridad restaurada correctamente en este dispositivo.',
+        });
+      } else {
+        setStatusMessage({
+          type: 'err',
+          text: res.error || 'No se pudo restaurar la copia de seguridad.',
+        });
+      }
+    } catch {
+      setStatusMessage({
+        type: 'err',
+        text: 'Error al leer el archivo seleccionado.',
+      });
+    }
   };
 
   const handleManualSync = async (forceAll = false) => {
@@ -522,15 +553,34 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void handleManualSync(true)}
-                  disabled={isSyncing || !isSupabaseReady}
-                  className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-stone-200 hover:bg-stone-300 disabled:opacity-50 text-stone-800 text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>Subir todo a la nube (Forzar respaldo completo)</span>
-                </button>
+                <input
+                  ref={restoreInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleRestoreBackupFile}
+                  className="hidden"
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => restoreInputRef.current?.click()}
+                    className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-white hover:bg-stone-100 border border-stone-300 text-stone-800 text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Restaurar CS (.json)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleManualSync(true)}
+                    disabled={isSyncing || !isSupabaseReady}
+                    className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-stone-200 hover:bg-stone-300 disabled:opacity-50 text-stone-800 text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                    <span>Subir todo a la nube</span>
+                  </button>
+                </div>
               </div>
 
               <div className="pt-3 border-t border-stone-200 flex justify-end gap-3">

@@ -273,11 +273,15 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     } else {
       const created = addEntradaUva(payload);
       const depZona = mapDepositoIdToZonaLd(created.depositoDestinoId);
+      const zonas =
+        created.tipoVino === 'Tinto'
+          ? ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', depZona, 'SUELO']
+          : ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', depZona, 'PRENSA', 'SUELO'];
       setAppccTriggerBanner({
         entradaId: created.id,
         fecha: created.fecha,
         parcelaNombre: created.parcelaNombre,
-        zonas: ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', depZona, 'PRENSA', 'SUELO'],
+        zonas,
       });
     }
     setIsModalOpen(false);
@@ -965,12 +969,36 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
               {!editingEntrada && (
                 <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-start gap-2 text-xs text-emerald-950">
                   <Sparkles className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold">Trigger APPCC automático al guardar</div>
-                    <div className="text-emerald-800 mt-0.5">
-                      Se registrará limpieza y desinfección (<strong>OK</strong>) para{' '}
-                      <strong>Despalilladora</strong>, <strong>Bombas</strong>, <strong>Mangueras</strong>,{' '}
-                      <strong>{mapDepositoIdToZonaLd(formData.depositoDestinoId)}</strong>, Prensa y Suelo.
+                  <div className="space-y-1">
+                    <div className="font-bold">Enlace automático a Elaboración y APPCC al guardar</div>
+                    <div className="text-emerald-800">
+                      {formData.tipoVino === 'Tinto' ? (
+                        <>
+                          <strong>Elaboración (Dep. {formData.depositoDestinoId}):</strong>{' '}
+                          {Math.round(formData.kgTotales * 0.96 * 100) / 100} kg de pasta · origen{' '}
+                          <strong>Despalillado</strong> (-4% raspón:{' '}
+                          {Math.round(formData.kgTotales * 0.04 * 100) / 100} kg).
+                        </>
+                      ) : (
+                        <>
+                          <strong>Elaboración (Dep. {formData.depositoDestinoId}):</strong>{' '}
+                          {formData.litrosMosto} L de mosto · procedencia <strong>Prensa</strong>.
+                        </>
+                      )}
+                    </div>
+                    <div className="text-emerald-800">
+                      <strong>APPCC:</strong> L+D (<strong>Despalilladora</strong>,{' '}
+                      <strong>Bombas</strong>, <strong>Mangueras</strong>,{' '}
+                      <strong>{mapDepositoIdToZonaLd(formData.depositoDestinoId)}</strong>
+                      {formData.tipoVino !== 'Tinto' ? ', Prensa' : ''} y Suelo) y subproductos:{' '}
+                      <strong>Raspón de despalillado (4%)</strong>
+                      {formData.tipoVino !== 'Tinto' ? (
+                        <>
+                          {' '}
+                          + <strong>Bagazo de prensado</strong>
+                        </>
+                      ) : null}
+                      .
                     </div>
                   </div>
                 </div>

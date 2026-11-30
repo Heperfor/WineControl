@@ -18,21 +18,41 @@ import {
 } from '../types/winery';
 import { TIPO_VINO_THEME, inferTipoVinoFromVarieties } from '../utils/wineType';
 import { getLocalIsoDate } from '../utils/dateUtils';
+import {
+  estimateBagazoDescubeKg,
+  parseBagazoKgFromObservaciones,
+} from '../utils/appccAutomation';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 
 const OPERACIONES_ENOLOGICAS: OperacionElaboracion[] = [
   'Battonage sobre lías finas',
   'Clarificación',
   'Correcciones',
+  'Descube/Prensado',
   'Desfangado estático en frío',
   'Ensamblaje / Coupage',
   'Estabilización por frío',
   'Fermentación maloláctica',
   'Filtración',
-  'Remontado / Bazuqueo',
+  'Fin FA',
   'Sulfitado',
   'Trasiego y desborre',
 ];
+
+const OPERACIONES_FILTRO: OperacionElaboracion[] = [
+  'Entrada mosto (Prensa)',
+  'Encubado pasta (Despalillado)',
+  ...OPERACIONES_ENOLOGICAS,
+];
+
+const isPastaKgElab = (el: ElaboracionRegistro): boolean =>
+  el.operacionRealizada === 'Encubado pasta (Despalillado)';
+
+const stripBagazoTag = (obs?: string): string =>
+  (obs || '')
+    .replace(/(?:^|\s*·\s*)Bagazo(?:\s+de\s+prensado)?\s*:\s*\d+(?:[.,]\d+)?\s*kg/gi, '')
+    .replace(/^\s*·\s*/, '')
+    .trim();
 
 interface ElaboracionViewProps {
   initialOpenModal?: boolean;
@@ -84,6 +104,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     gradoAlcoholico: number;
     cantidadSulfitado: string;
     detalleCorreccion: string;
+    observaciones: string;
+    bagazoKg: number;
     porcentajesVariedades: Array<{ variedad: string; porcentaje: number }>;
   }>({
     fecha: getLocalIsoDate(),
@@ -97,6 +119,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     gradoAlcoholico: 12.5,
     cantidadSulfitado: '',
     detalleCorreccion: '',
+    observaciones: '',
+    bagazoKg: 300,
     porcentajesVariedades: [{ variedad: VARIEDADES_PREDEFINIDAS[0], porcentaje: 100 }],
   });
 
@@ -156,18 +180,21 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
         ? depObj.variedades.map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }))
         : [{ variedad: VARIEDADES_PREDEFINIDAS[0], porcentaje: 100 }];
 
+    const initialLitros = depObj?.litrosActuales || 1000;
     setFormData({
       fecha: today,
       depositoOrigenId: chosenDepId,
       depositoDestinoId: chosenDepId,
       destinoTipo: 'mismo_deposito',
-      cantidadLitros: depObj?.litrosActuales || 1000,
+      cantidadLitros: initialLitros,
       operacionRealizada: 'Battonage sobre lías finas',
       tipoVino: inferTankTipoVino(chosenDepId, initialVars),
       anada: inferTankAnada(chosenDepId, Number(today.slice(0, 4))),
       gradoAlcoholico: inferTankGrado(chosenDepId),
       cantidadSulfitado: '',
       detalleCorreccion: '',
+      observaciones: '',
+      bagazoKg: estimateBagazoDescubeKg(chosenDepId, initialLitros, entradasUva, elaboraciones),
       porcentajesVariedades: initialVars,
     });
     setIsModalOpen(true);
@@ -175,6 +202,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
 
   const handleOpenEditModal = (elab: ElaboracionRegistro) => {
     setEditingElaboracion(elab);
+    const parsedBagazo = parseBagazoKgFromObservaciones(elab.observaciones);
     setFormData({
       fecha: elab.fecha,
       depositoOrigenId: elab.depositoOrigenId,
@@ -187,6 +215,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       gradoAlcoholico: elab.gradoAlcoholico ?? inferTankGrado(elab.depositoOrigenId),
       cantidadSulfitado: elab.cantidadSulfitado || '',
       detalleCorreccion: elab.detalleCorreccion || '',
+      observaciones: stripBagazoTag(elab.observaciones),
+      bagazoKg:
+        parsedBagazo ??
+        estimateBagazoDescubeKg(elab.depositoOrigenId, elab.cantidadLitros, entradasUva, elaboraciones),
       porcentajesVariedades: [...elab.porcentajesVariedades],
     });
     setIsModalOpen(true);
@@ -198,15 +230,17 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       depObj && depObj.variedades.length > 0
         ? depObj.variedades.map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }))
         : [{ variedad: VARIEDADES_PREDEFINIDAS[0], porcentaje: 100 }];
+    const nextLitros = depObj ? depObj.litrosActuales : formData.cantidadLitros;
 
     setFormData({
       ...formData,
       depositoOrigenId: depId,
-      cantidadLitros: depObj ? depObj.litrosActuales : formData.cantidadLitros,
+      cantidadLitros: nextLitros,
       porcentajesVariedades: vars,
       tipoVino: inferTankTipoVino(depId, vars),
       anada: inferTankAnada(depId, Number(formData.fecha.slice(0, 4))),
       gradoAlcoholico: inferTankGrado(depId),
+      bagazoKg: estimateBagazoDescubeKg(depId, nextLitros, entradasUva, elaboraciones),
     });
   };
 
@@ -216,10 +250,22 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       return;
     }
 
+    const { bagazoKg, observaciones, ...rest } = formData;
+    const baseObs = stripBagazoTag(observaciones);
+    const finalObs =
+      rest.operacionRealizada === 'Descube/Prensado' && rest.tipoVino === 'Tinto' && bagazoKg > 0
+        ? [baseObs, `Bagazo de prensado: ${Math.round(bagazoKg)} kg`].filter(Boolean).join(' · ')
+        : baseObs || undefined;
+
+    const payload = {
+      ...rest,
+      observaciones: finalObs,
+    };
+
     if (editingElaboracion) {
-      updateElaboracion(editingElaboracion.id, formData);
+      updateElaboracion(editingElaboracion.id, payload);
     } else {
-      addElaboracion(formData);
+      addElaboracion(payload);
     }
     setIsModalOpen(false);
   };
@@ -261,7 +307,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
             Elaboración
           </h2>
           <p className="text-xs text-stone-500 mt-0.5">
-            Trasiegos, battonage, clarificación, filtración, sulfitado y correcciones.
+            Encubados de vendimia, fin FA, descube/prensado, trasiegos, battonage, clarificación, sulfitado y correcciones.
           </p>
         </div>
 
@@ -309,7 +355,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
             className="px-3 py-2 text-sm border border-stone-300 rounded-xl bg-white text-stone-700"
           >
             <option value="">Todas las Operaciones</option>
-            {OPERACIONES_ENOLOGICAS.map((op) => (
+            {OPERACIONES_FILTRO.map((op) => (
               <option key={op} value={op}>
                 {op}
               </option>
@@ -341,7 +387,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   </h3>
                 </div>
                 <span className="text-sm font-bold text-stone-900 tabular-nums shrink-0 bg-stone-100 px-2.5 py-1 rounded-xl">
-                  {elab.cantidadLitros.toLocaleString('es-ES')} L
+                  {elab.cantidadLitros.toLocaleString('es-ES')} {isPastaKgElab(elab) ? 'kg pasta' : 'L'}
                 </span>
               </div>
 
@@ -352,6 +398,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                     ? `Dosis: ${elab.cantidadSulfitado}`
                     : elab.detalleCorreccion}
                 </div>
+              ) : elab.observaciones ? (
+                <div className="p-2 rounded-xl bg-stone-50 border border-stone-200 text-[11px] text-stone-600">
+                  {elab.observaciones}
+                </div>
               ) : null}
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -360,7 +410,15 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   {elab.depositoOrigenId}
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-stone-400" />
-                {elab.destinoTipo === 'mismo_deposito' ? (
+                {elab.operacionRealizada === 'Entrada mosto (Prensa)' ? (
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 font-semibold border border-emerald-200">
+                    Procedencia: Prensa
+                  </span>
+                ) : elab.operacionRealizada === 'Encubado pasta (Despalillado)' ? (
+                  <span className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-800 font-semibold border border-rose-200">
+                    Origen: Despalillado (-4% raspón)
+                  </span>
+                ) : elab.destinoTipo === 'mismo_deposito' ? (
                   <span className="px-2.5 py-1 rounded-lg bg-stone-100 text-stone-700 font-medium">
                     Mismo depósito
                   </span>
@@ -429,8 +487,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                 <th className="py-3.5 px-4">Fecha</th>
                 <th className="py-3.5 px-4">Depósito Origen</th>
                 <th className="py-3.5 px-4">Operación Realizada</th>
-                <th className="py-3.5 px-4 text-right">Litros</th>
-                <th className="py-3.5 px-4">Destino</th>
+                <th className="py-3.5 px-4 text-right">Cantidad</th>
+                <th className="py-3.5 px-4">Origen / Destino</th>
                 <th className="py-3.5 px-4">% Variedades</th>
                 <th className="py-3.5 px-4">Añada / Grado</th>
                 <th className="py-3.5 px-4 text-center">Tipo de Vino</th>
@@ -458,7 +516,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                       </span>
                     </td>
 
-                    {/* Operacion (solo nombre general en rojo y dosis donde proceda) */}
+                    {/* Operacion (solo nombre general en rojo y dosis/procedencia donde proceda) */}
                     <td className="py-3.5 px-4">
                       <div className="font-semibold text-rose-900 flex items-center gap-1.5">
                         <span>{elab.operacionRealizada}</span>
@@ -473,17 +531,34 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                           Dosis: {elab.detalleCorreccion}
                         </div>
                       )}
+                      {elab.observaciones &&
+                        elab.operacionRealizada !== 'Sulfitado' &&
+                        elab.operacionRealizada !== 'Correcciones' && (
+                          <div className="text-[11px] text-stone-500 mt-0.5 max-w-[260px]">
+                            {elab.observaciones}
+                          </div>
+                        )}
                     </td>
 
-                    {/* Litros */}
-                    <td className="py-3.5 px-4 text-right font-bold text-stone-900">
+                    {/* Cantidad (L o kg pasta) */}
+                    <td className="py-3.5 px-4 text-right font-bold text-stone-900 whitespace-nowrap tabular-nums">
                       {elab.cantidadLitros.toLocaleString('es-ES')}{' '}
-                      <span className="text-xs font-normal text-stone-500">L</span>
+                      <span className="text-xs font-normal text-stone-500">
+                        {isPastaKgElab(elab) ? 'kg pasta' : 'L'}
+                      </span>
                     </td>
 
-                    {/* Destino */}
+                    {/* Origen / Destino */}
                     <td className="py-3.5 px-4">
-                      {elab.destinoTipo === 'mismo_deposito' ? (
+                      {elab.operacionRealizada === 'Entrada mosto (Prensa)' ? (
+                        <span className="text-xs px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 font-semibold border border-emerald-200 whitespace-nowrap">
+                          Prensa → Dep. {elab.depositoOrigenId}
+                        </span>
+                      ) : elab.operacionRealizada === 'Encubado pasta (Despalillado)' ? (
+                        <span className="text-xs px-2.5 py-1 rounded-lg bg-rose-50 text-rose-800 font-semibold border border-rose-200 whitespace-nowrap">
+                          Despalillado → Dep. {elab.depositoOrigenId}
+                        </span>
+                      ) : elab.destinoTipo === 'mismo_deposito' ? (
                         <span className="text-xs px-2.5 py-1 rounded-lg bg-stone-100 text-stone-700 font-medium border border-stone-200">
                           Mismo depósito
                         </span>
@@ -626,10 +701,28 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   id="elab-operacion"
                   required
                   value={formData.operacionRealizada}
-                  onChange={(e) => setFormData({ ...formData, operacionRealizada: e.target.value as OperacionElaboracion })}
+                  onChange={(e) => {
+                    const nextOp = e.target.value as OperacionElaboracion;
+                    setFormData({
+                      ...formData,
+                      operacionRealizada: nextOp,
+                      bagazoKg:
+                        nextOp === 'Descube/Prensado'
+                          ? estimateBagazoDescubeKg(
+                              formData.depositoOrigenId,
+                              formData.cantidadLitros,
+                              entradasUva,
+                              elaboraciones
+                            )
+                          : formData.bagazoKg,
+                    });
+                  }}
                   className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white font-medium text-rose-900"
                 >
-                  {OPERACIONES_ENOLOGICAS.map((op) => (
+                  {(OPERACIONES_ENOLOGICAS.includes(formData.operacionRealizada)
+                    ? OPERACIONES_ENOLOGICAS
+                    : [formData.operacionRealizada, ...OPERACIONES_ENOLOGICAS]
+                  ).map((op) => (
                     <option key={op} value={op}>
                       {op}
                     </option>
@@ -726,20 +819,83 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                 </div>
               )}
 
+              {/* If Descube/Prensado is selected: APPCC Bagazo output */}
+              {formData.operacionRealizada === 'Descube/Prensado' && (
+                <div
+                  className={`p-3.5 rounded-xl border space-y-2 ${
+                    formData.tipoVino === 'Tinto'
+                      ? 'bg-emerald-50 border-emerald-200'
+                      : 'bg-amber-50 border-amber-200'
+                  }`}
+                >
+                  {formData.tipoVino === 'Tinto' ? (
+                    <>
+                      <div className="text-xs font-semibold text-emerald-950">
+                        Descube/Prensado de vino tinto: generará asiento automático de{' '}
+                        <strong>Bagazo de prensado</strong> y limpieza de <strong>Prensa</strong> en APPCC.
+                      </div>
+                      <div>
+                        <label htmlFor="elab-bagazo-kg" className="block font-medium text-emerald-950 text-xs mb-1">
+                          Bagazo de prensado generado (kg, para APPCC) *
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="elab-bagazo-kg"
+                            type="number"
+                            required
+                            min={1}
+                            value={formData.bagazoKg || ''}
+                            onChange={(e) => setFormData({ ...formData, bagazoKg: Number(e.target.value) })}
+                            className="w-full px-3 py-2 border border-emerald-300 rounded-xl bg-white text-stone-900 text-sm font-semibold pr-10 tabular-nums"
+                          />
+                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400">kg</span>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-xs font-medium text-amber-950">
+                      El Descube/Prensado aplica únicamente a vinos <strong>Tintos</strong>. Cambia el Tipo de Vino a{' '}
+                      <strong>Tinto</strong> para registrar la salida de subproducto bagazo en APPCC.
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Cantidad Litros and Destino */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label htmlFor="elab-litros" className="block font-medium text-stone-700 mb-1">Cantidad en Litros Intervenidos *</label>
+                  <label htmlFor="elab-litros" className="block font-medium text-stone-700 mb-1">
+                    {formData.operacionRealizada === 'Encubado pasta (Despalillado)'
+                      ? 'Cantidad de Pasta (kg) *'
+                      : 'Cantidad en Litros Intervenidos *'}
+                  </label>
                   <div className="relative">
                     <input
                       id="elab-litros"
                       type="number"
                       required
                       value={formData.cantidadLitros}
-                      onChange={(e) => setFormData({ ...formData, cantidadLitros: Number(e.target.value) })}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setFormData({
+                          ...formData,
+                          cantidadLitros: val,
+                          bagazoKg:
+                            formData.operacionRealizada === 'Descube/Prensado'
+                              ? estimateBagazoDescubeKg(
+                                  formData.depositoOrigenId,
+                                  val,
+                                  entradasUva,
+                                  elaboraciones
+                                )
+                              : formData.bagazoKg,
+                        });
+                      }}
                       className="w-full px-3 py-2 border border-stone-300 rounded-xl pr-8 font-semibold"
                     />
-                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400">L</span>
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400">
+                      {formData.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg' : 'L'}
+                    </span>
                   </div>
                 </div>
 

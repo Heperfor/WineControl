@@ -1273,7 +1273,8 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                         <div>
                           <strong className="text-stone-900">{el.operacionRealizada}</strong>
                           <span className="text-stone-500 ml-2">
-                            ({el.fecha} · {el.cantidadLitros} L)
+                            ({el.fecha} · {el.cantidadLitros}{' '}
+                            {el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg pasta' : 'L'})
                           </span>
                           {el.cantidadSulfitado && (
                             <span className="text-indigo-800 ml-2">· {el.cantidadSulfitado}</span>
@@ -1418,7 +1419,10 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                     </span>
                   </div>
                   <div className="text-stone-500 mt-0.5">
-                    {el.fecha} · {el.cantidadLitros} L intervenidos
+                    {el.fecha} · {el.cantidadLitros}{' '}
+                    {el.operacionRealizada === 'Encubado pasta (Despalillado)'
+                      ? 'kg pasta intervenidos'
+                      : 'L intervenidos'}
                     {el.cantidadSulfitado ? ` · Dosis: ${el.cantidadSulfitado}` : ''}
                     {el.detalleCorreccion ? ` · Dosis: ${el.detalleCorreccion}` : ''}
                   </div>

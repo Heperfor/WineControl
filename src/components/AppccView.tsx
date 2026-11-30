@@ -1308,7 +1308,7 @@ export const AppccView: React.FC<AppccViewProps> = ({ initialMonth }) => {
                     Registro de Residuos y Subproductos (Bagazo / Raspón a Finca)
                   </h3>
                   <p className="text-xs text-stone-500">
-                    El raspón se registra automáticamente al crear entradas de vendimia; bagazo y otros residuos añadibles manualmente.
+                    El raspón y el bagazo de prensado en blancos se registran automáticamente en vendimia; el bagazo de tintos se registra al realizar Descube/Prensado en Elaboración.
                   </p>
                 </div>
               </div>
@@ -1611,9 +1611,10 @@ export const AppccView: React.FC<AppccViewProps> = ({ initialMonth }) => {
                 <tbody className="divide-y divide-stone-200">
                   {elaboraciones.map((el) => {
                     const dep = depositos.find((d) => d.id === el.depositoOrigenId);
-                    const qResult = [el.cantidadSulfitado, el.detalleCorreccion, dep?.vinoNombre]
+                    const qResult = [el.cantidadSulfitado, el.detalleCorreccion, el.observaciones, dep?.vinoNombre]
                       .filter(Boolean)
                       .join(' · ');
+                    const unidad = el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg' : 'L';
                     return (
                       <tr key={el.id} className="hover:bg-stone-50">
                         <td className="p-2.5 tabular-nums font-semibold text-stone-900 whitespace-nowrap">
@@ -1626,7 +1627,7 @@ export const AppccView: React.FC<AppccViewProps> = ({ initialMonth }) => {
                           {el.porcentajesVariedades.map((v) => v.variedad).join(', ') || '-'}
                         </td>
                         <td className="p-2.5 text-right tabular-nums font-bold">
-                          {el.cantidadLitros} L
+                          {el.cantidadLitros} {unidad}
                         </td>
                         <td className="p-2.5 font-semibold text-stone-900">
                           {el.operacionRealizada}
