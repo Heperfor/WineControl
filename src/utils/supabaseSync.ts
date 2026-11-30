@@ -130,8 +130,24 @@ export interface WineryDatabaseState {
   infoviDeclaraciones: InfoviDeclaracion[];
 }
 
+export interface RemoteSyncFlags {
+  hasConfig: boolean;
+  hasDepositos: boolean;
+  hasAeatSuma: boolean;
+  hasMrL1SumaEntradas: boolean;
+  hasMrL1SumaSalidas: boolean;
+  hasMrL2Suma: boolean;
+  hasMrL3Suma: boolean;
+}
+
 export type SyncResult =
-  | { ok: true; state?: WineryDatabaseState; pushedCount?: number; missingOptionalTables?: SyncTableName[] }
+  | {
+      ok: true;
+      state?: WineryDatabaseState;
+      pushedCount?: number;
+      missingOptionalTables?: SyncTableName[];
+      remoteFlags?: RemoteSyncFlags;
+    }
   | { ok: false; errorMessage: string; errorCode?: string };
 
 const UPSERT_ORDER: SyncTableName[] = [...SYNC_TABLES];
@@ -179,6 +195,9 @@ const formatSupabaseError = (table: string, error: { code?: string; message?: st
   }
   if (code === 'PGRST204') {
     return `Columna no encontrada en "${table}": ${msg}`;
+  }
+  if (lower.includes('has no field') && lower.includes('updated_at')) {
+    return `Falta la columna "updated_at" en la tabla "${table}" de Supabase (el trigger de actualización la requiere).`;
   }
   if (code === '23503' || lower.includes('foreign key')) {
     return `Falta un registro relacionado en Supabase para "${table}". Pulsa "Subir todo a la nube" en Configuración.`;
@@ -1719,7 +1738,17 @@ export const pullAllFromSupabase = async (): Promise<SyncResult> => {
         : (infoviRes.data || []).map(fromInfoviDeclaracionRow),
     };
 
-    return { ok: true, state, missingOptionalTables };
+    const remoteFlags: RemoteSyncFlags = {
+      hasConfig: Boolean(cfgRes.data?.[0]),
+      hasDepositos: Boolean(depRes.data && depRes.data.length > 0),
+      hasAeatSuma: Boolean(aeatSumRes.data?.[0]),
+      hasMrL1SumaEntradas: Boolean(mrL1SumEntRow),
+      hasMrL1SumaSalidas: Boolean(mrL1SumSalRow),
+      hasMrL2Suma: Boolean(mrL2SumRes.data?.[0]),
+      hasMrL3Suma: Boolean(mrL3SumRes.data?.[0]),
+    };
+
+    return { ok: true, state, missingOptionalTables, remoteFlags };
   } catch (err: any) {
     return {
       ok: false,

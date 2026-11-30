@@ -662,7 +662,8 @@ export const syncMedioRuralLibro4 = (
 export const shouldElaboracionBeInLibro5 = (el: ElaboracionRegistro): boolean => {
   return (
     el.operacionRealizada === 'Desfangado estático en frío' ||
-    el.operacionRealizada === 'Remontado / Bazuqueo' ||
+    el.operacionRealizada === 'Fin FA' ||
+    el.operacionRealizada === 'Descube/Prensado' ||
     el.operacionRealizada === 'Fermentación maloláctica' ||
     el.operacionRealizada === 'Trasiego y desborre' ||
     el.operacionRealizada === 'Ensamblaje / Coupage'
@@ -706,7 +707,8 @@ export const buildMedioRuralL5FromEntrada = (
 
 const getProcesoCodigoArt10 = (op: string): string => {
   if (op === 'Desfangado estático en frío') return 'DESF · Desfangado en frío';
-  if (op === 'Remontado / Bazuqueo') return 'MAC · Remontado / Bazuqueo';
+  if (op === 'Fin FA') return 'FA · Fin fermentación alcohólica';
+  if (op === 'Descube/Prensado') return 'DESC · Descube / Prensado';
   if (op === 'Fermentación maloláctica') return 'FML · Fermentación maloláctica';
   if (op === 'Trasiego y desborre') return 'TRAS · Trasiego e desborre';
   if (op === 'Ensamblaje / Coupage') return 'COUP · Ensamblaxe / Coupage';

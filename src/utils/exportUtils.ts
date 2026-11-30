@@ -60,7 +60,8 @@ export const exportWineryRegistryToExcel = (data: ExportContextData, filename?: 
       ? el.cantidadSulfitado || ''
       : el.operacionRealizada === 'Correcciones'
       ? el.detalleCorreccion || ''
-      : '';
+      : el.observaciones || '';
+    const unidad = el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg pasta' : 'L';
 
     return {
       'Nº Asiento': index + 1,
@@ -68,8 +69,8 @@ export const exportWineryRegistryToExcel = (data: ExportContextData, filename?: 
       'Depósito Origen': el.depositoOrigenId,
       'Tipo de Vino': el.tipoVino || inferTipoVinoFromVarieties(el.porcentajesVariedades),
       'Operación Realizada': el.operacionRealizada,
-      'Dosis Aplicada': detalleExtra || '-',
-      'Litros Intervenidos': el.cantidadLitros,
+      'Detalle / Dosis': detalleExtra || '-',
+      'Cantidad (L / kg)': `${el.cantidadLitros} ${unidad}`,
       'Destino / Trasiego': el.depositoDestinoId || (el.destinoTipo === 'mismo_deposito' ? 'Mismo depósito' : el.destinoTipo),
       'Composición Varietal': varStr,
     };
@@ -300,7 +301,8 @@ export const exportOfficialRegistryPDF = (
         ? el.cantidadSulfitado || '-'
         : el.operacionRealizada === 'Correcciones'
         ? el.detalleCorreccion || '-'
-        : '-';
+        : el.observaciones || '-';
+      const unidad = el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg' : 'L';
 
       return [
         el.fecha,
@@ -308,7 +310,7 @@ export const exportOfficialRegistryPDF = (
         el.tipoVino || inferTipoVinoFromVarieties(el.porcentajesVariedades),
         el.operacionRealizada,
         detalle,
-        `${el.cantidadLitros.toLocaleString('es-ES')} L`,
+        `${el.cantidadLitros.toLocaleString('es-ES')} ${unidad}`,
         el.depositoDestinoId || (el.destinoTipo === 'mismo_deposito' ? 'Mismo Depósito' : el.destinoTipo),
         el.porcentajesVariedades.map((v) => `${v.variedad} ${v.porcentaje}%`).join(', '),
       ];

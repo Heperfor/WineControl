@@ -151,14 +151,15 @@ export const exportAppccManualSanidadPDF = (payload: AppccPdfPayload) => {
       payload.elaboraciones.length > 0
         ? payload.elaboraciones.map((el) => {
             const dep = payload.depositos.find((d) => d.id === el.depositoOrigenId);
-            const qLote = [el.cantidadSulfitado, el.detalleCorreccion, dep?.vinoNombre]
+            const qLote = [el.cantidadSulfitado, el.detalleCorreccion, el.observaciones, dep?.vinoNombre]
               .filter(Boolean)
               .join(' · ');
+            const unidad = el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg' : 'L';
             return [
               el.fecha,
               el.depositoOrigenId,
               el.porcentajesVariedades.map((v) => v.variedad).join(', ') || '-',
-              `${el.cantidadLitros} L`,
+              `${el.cantidadLitros} ${unidad}`,
               el.operacionRealizada,
               qLote || '-',
               el.depositoDestinoId || '-',

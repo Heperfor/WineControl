@@ -11,6 +11,7 @@ import {
   MovimientoInsumo,
 } from '../types/winery';
 import { getLocalIsoDate } from './dateUtils';
+import { inferTipoVinoFromVarieties } from './wineType';
 
 const isWoodOrAmphoraZone = (zona: string, tipoRecipiente?: string): boolean => {
   const upper = zona.trim().toUpperCase();
@@ -133,6 +134,9 @@ export const buildLimpiezaForEntradaUva = (
   const nowIso = new Date().toISOString();
   const baseTag = `Vendimia ${entrada.parcelaNombre} (${entrada.kgTotales} kg) → Dep. ${entrada.depositoDestinoId}`;
   const esMaderaOAnfora = isWoodOrAmphoraZone(depZona, entrada.tipoRecipiente);
+  const tipoVino =
+    entrada.tipoVino || inferTipoVinoFromVarieties(entrada.desgloseVariedades, entrada.parcelaNombre);
+  const usaPrensaEnVendimia = tipoVino !== 'Tinto';
 
   const items: Array<{ zona: string; categoria: CategoriaLimpiezaAppcc; producto: string; obs: string }> = [
     {
@@ -161,12 +165,16 @@ export const buildLimpiezaForEntradaUva = (
         : 'Sosa cáustica diluida (2-10%) + aclarado abundante previo a encubado',
       obs: `Preparación higiénica del depósito receptor (${entrada.tipoRecipiente}, ${entrada.id}): ${baseTag}`,
     },
-    {
-      zona: 'PRENSA',
-      categoria: 'MAQUINARIA',
-      producto: 'Agua potable a presión (antes y después de uso)',
-      obs: `Higienización tolva/prensa en recepción vendimia (${entrada.id}): ${baseTag}`,
-    },
+    ...(usaPrensaEnVendimia
+      ? [
+          {
+            zona: 'PRENSA',
+            categoria: 'MAQUINARIA' as CategoriaLimpiezaAppcc,
+            producto: 'Agua potable a presión (antes y después de uso)',
+            obs: `Higienización prensa tras prensado de uva ${tipoVino.toLowerCase()} (${entrada.id}): ${baseTag}`,
+          },
+        ]
+      : []),
     {
       zona: 'SUELO',
       categoria: 'INSTALACIONES',
@@ -190,23 +198,131 @@ export const buildLimpiezaForEntradaUva = (
   }));
 };
 
+export const buildResiduosForEntradaUva = (
+  entrada: EntradaUva,
+  responsable: string
+): AppccResiduoRegistro[] => {
+  const nowIso = new Date().toISOString();
+  const tipoVino =
+    entrada.tipoVino || inferTipoVinoFromVarieties(entrada.desgloseVariedades, entrada.parcelaNombre);
+  const kgRasponEst = Math.max(1, Math.round(entrada.kgTotales * 0.04));
+
+  const registros: AppccResiduoRegistro[] = [
+    {
+      id: `APPCC-RES-AUTO-${entrada.id}-RASPON`,
+      fecha: entrada.fecha,
+      tipoResiduo: 'Raspón de despalillado',
+      cantidadEstimada: `~${kgRasponEst} kg (4% despalillado)`,
+      destino: 'A finca / viñedo propio para compostar',
+      parcelaDestino: entrada.parcelaNombre,
+      conforme: true,
+      responsable,
+      origenAutomatico: 'Vendimia',
+      referenciaOperacionId: entrada.id,
+      observaciones: `Generación automática tras despalillado de ${entrada.kgTotales} kg (${tipoVino} · ${entrada.parcelaNombre})`,
+      fechaRegistro: nowIso,
+    },
+  ];
+
+  // El prensado en vendimia de blancos/rosados genera bagazo de prensado inmediato.
+  // Los tintos fermentan con hollejos/pasta y generan el bagazo al realizar Descube/Prensado.
+  if (tipoVino !== 'Tinto') {
+    const kgDespalillado = Math.max(0, entrada.kgTotales - kgRasponEst);
+    const litros = entrada.litrosMosto || 0;
+    const kgBagazoEst =
+      litros > 0 && kgDespalillado > litros
+        ? Math.max(1, Math.round(kgDespalillado - litros))
+        : Math.max(1, Math.round(entrada.kgTotales * 0.28));
+
+    registros.push({
+      id: `APPCC-RES-AUTO-${entrada.id}-BAGAZO`,
+      fecha: entrada.fecha,
+      tipoResiduo: 'Bagazo de prensado',
+      cantidadEstimada: `~${kgBagazoEst} kg (prensado vendimia)`,
+      destino: 'A finca / viñedo propio para compostar',
+      parcelaDestino: entrada.parcelaNombre,
+      conforme: true,
+      responsable,
+      origenAutomatico: 'Vendimia',
+      referenciaOperacionId: entrada.id,
+      observaciones: `Generación automática de bagazo tras prensado de ${entrada.kgTotales} kg (${tipoVino} · ${litros} L mosto · ${entrada.parcelaNombre})`,
+      fechaRegistro: nowIso,
+    });
+  }
+
+  return registros;
+};
+
 export const buildResiduoForEntradaUva = (
   entrada: EntradaUva,
   responsable: string
-): AppccResiduoRegistro => {
-  const kgRasponEst = Math.max(2, Math.round(entrada.kgTotales * 0.04));
+): AppccResiduoRegistro => buildResiduosForEntradaUva(entrada, responsable)[0];
+
+export const parseBagazoKgFromObservaciones = (observaciones?: string): number | undefined => {
+  if (!observaciones) return undefined;
+  const match = observaciones.match(/bagazo(?:\s+de\s+prensado)?\s*:\s*(\d+(?:[.,]\d+)?)\s*kg/i);
+  if (!match) return undefined;
+  const val = Number(match[1].replace(',', '.'));
+  return Number.isFinite(val) && val > 0 ? Math.round(val) : undefined;
+};
+
+export const estimateBagazoDescubeKg = (
+  depositoOrigenId: string,
+  cantidadLitros: number,
+  entradasUva: EntradaUva[],
+  elaboraciones: ElaboracionRegistro[]
+): number => {
+  const pastaTotal = elaboraciones
+    .filter(
+      (e) =>
+        e.operacionRealizada === 'Encubado pasta (Despalillado)' &&
+        (e.depositoOrigenId === depositoOrigenId || e.depositoDestinoId === depositoOrigenId)
+    )
+    .reduce((sum, e) => sum + (e.cantidadLitros || 0), 0);
+
+  if (pastaTotal > cantidadLitros && cantidadLitros > 0) {
+    return Math.max(1, Math.round(pastaTotal - cantidadLitros));
+  }
+
+  const entradaTintoKg = entradasUva
+    .filter((e) => e.depositoDestinoId === depositoOrigenId && e.tipoVino === 'Tinto')
+    .reduce((sum, e) => sum + Math.round(e.kgTotales * 0.96), 0);
+
+  if (entradaTintoKg > cantidadLitros && cantidadLitros > 0) {
+    return Math.max(1, Math.round(entradaTintoKg - cantidadLitros));
+  }
+
+  return Math.max(1, Math.round((cantidadLitros || 100) * 0.3));
+};
+
+export const buildResiduoForElaboracion = (
+  elab: ElaboracionRegistro,
+  entradasUva: EntradaUva[],
+  elaboraciones: ElaboracionRegistro[],
+  responsable: string
+): AppccResiduoRegistro | null => {
+  if (elab.operacionRealizada !== 'Descube/Prensado' || elab.tipoVino !== 'Tinto') {
+    return null;
+  }
+
+  const explicitKg = parseBagazoKgFromObservaciones(elab.observaciones);
+  const kgBagazo =
+    explicitKg ??
+    estimateBagazoDescubeKg(elab.depositoOrigenId, elab.cantidadLitros, entradasUva, elaboraciones);
+
   return {
-    id: `APPCC-RES-AUTO-${entrada.id}`,
-    fecha: entrada.fecha,
-    tipoResiduo: 'Raspón de despalillado',
-    cantidadEstimada: `~${kgRasponEst} kg (estimado 4% vendimia)`,
+    id: `APPCC-RES-AUTO-${elab.id}-BAGAZO`,
+    fecha: elab.fecha,
+    tipoResiduo: 'Bagazo de prensado',
+    cantidadEstimada: explicitKg
+      ? `${kgBagazo} kg (descube/prensado tinto)`
+      : `~${kgBagazo} kg (estimado descube/prensado)`,
     destino: 'A finca / viñedo propio para compostar',
-    parcelaDestino: entrada.parcelaNombre,
     conforme: true,
     responsable,
-    origenAutomatico: 'Vendimia',
-    referenciaOperacionId: entrada.id,
-    observaciones: `Generación automática tras despalillado de ${entrada.kgTotales} kg (${entrada.parcelaNombre})`,
+    origenAutomatico: 'Elaboración',
+    referenciaOperacionId: elab.id,
+    observaciones: `Salida automática de bagazo tras Descube/Prensado tinto en Dep. ${elab.depositoOrigenId} (${elab.cantidadLitros} L vino · ${elab.id})`,
     fechaRegistro: new Date().toISOString(),
   };
 };
@@ -218,7 +334,9 @@ export const buildLimpiezaForElaboracion = (
   const nowIso = new Date().toISOString();
   const origenZona = mapDepositoIdToZonaLd(elab.depositoOrigenId);
   const op = elab.operacionRealizada;
+  const esDescubePrensado = op === 'Descube/Prensado';
   const esTrasiegoOMovimiento =
+    esDescubePrensado ||
     elab.destinoTipo === 'deposito' ||
     elab.destinoTipo === 'merma_limpieza' ||
     op.includes('Trasiego') ||
@@ -227,8 +345,6 @@ export const buildLimpiezaForElaboracion = (
     op.includes('Clarificación') ||
     op.includes('Estabilización') ||
     op.includes('Ensamblaje');
-
-  const esRemontado = op.includes('Remontado');
 
   const items: Array<{ zona: string; categoria: CategoriaLimpiezaAppcc; producto: string; obs: string }> = [];
 
@@ -256,6 +372,15 @@ export const buildLimpiezaForElaboracion = (
       });
     }
 
+    if (esDescubePrensado) {
+      items.push({
+        zona: 'PRENSA',
+        categoria: 'MAQUINARIA',
+        producto: 'Agua potable a presión + desinfección alimentaria (tras descube y prensado)',
+        obs: `Limpieza automática de prensa tras ${op} (Dep. ${elab.depositoOrigenId})`,
+      });
+    }
+
     items.push(
       {
         zona: 'BOMBAS',
@@ -276,34 +401,13 @@ export const buildLimpiezaForElaboracion = (
         obs: `Limpieza suelo tras ${op} (Dep. ${elab.depositoOrigenId})`,
       }
     );
-  } else if (esRemontado) {
-    items.push(
-      {
-        zona: 'BOMBAS',
-        categoria: 'MAQUINARIA',
-        producto: 'Circulación agua limpia antes y después de remontado',
-        obs: `Lavado automático de bomba · ${op} Dep. ${elab.depositoOrigenId}`,
-      },
-      {
-        zona: 'MANGUERAS',
-        categoria: 'MAQUINARIA',
-        producto: 'Circulación agua limpia antes y después de remontado',
-        obs: `Lavado automático de mangueras · ${op} Dep. ${elab.depositoOrigenId}`,
-      },
-      {
-        zona: 'UTILES LIMPIEZA',
-        categoria: 'INSTALACIONES',
-        producto: 'Agua limpia / desinfectante alimentario',
-        obs: `Utensilios de bazuqueo/remontado · Dep. ${elab.depositoOrigenId}`,
-      }
-    );
   } else {
-    // Sulfitado, Correcciones, Battonage, Maloláctica
+    // Fin FA, Sulfitado, Correcciones, Battonage, Maloláctica
     items.push({
       zona: 'UTILES LIMPIEZA',
       categoria: 'INSTALACIONES',
       producto: 'Agua potable / desinfectante alimentario (antes y después)',
-      obs: `Limpieza de útiles / dosificación para ${op} en Dep. ${elab.depositoOrigenId}`,
+      obs: `Limpieza de útiles / control para ${op} en Dep. ${elab.depositoOrigenId}`,
     });
   }
 
