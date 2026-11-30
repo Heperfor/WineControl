@@ -72,7 +72,8 @@ import {
   buildLimpiezaForElaboracion,
   buildLimpiezaForEmbotellado,
   buildLimpiezaForEntradaUva,
-  buildResiduoForEntradaUva,
+  buildResiduoForElaboracion,
+  buildResiduosForEntradaUva,
   extractSuppliersFromInsumos,
   generateBackfillAguaUntilToday,
   generateScheduledAppccForMonth,
@@ -121,12 +122,14 @@ import { inferTipoVinoFromMarca, inferTipoVinoFromVarieties } from '../utils/win
 import { isSupabaseConfigured, supabase } from '../utils/supabaseClient';
 import {
   DirtyIdsMap,
+  RemoteSyncFlags,
   SYNC_TABLES,
   SyncTableName,
   WineryDatabaseState,
   pullAllFromSupabase,
   pushChangesToSupabase,
 } from '../utils/supabaseSync';
+import { loadIdbSafetySnapshot, saveIdbSafetySnapshot } from '../utils/idbBackup';
 import { getLocalIsoDate } from '../utils/dateUtils';
 
 const normalizeTipoRecipiente = (tipo: string): TipoRecipiente => {
@@ -344,6 +347,7 @@ interface WineryContextType {
   // System management
   resetFloorPlanPositions: () => void;
   exportDatabaseJSON: () => string;
+  importDatabaseJSON: (jsonStr: string) => { ok: boolean; error?: string };
 }
 
 const STORAGE_KEY = 'adegatrace_db_v3_clean';
@@ -732,8 +736,6 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         );
         if (idx === -1) {
           merged.push(seed);
-        } else if (!merged[idx].confirmadaPresentada && merged[idx].origenDatos !== 'importada_pdf') {
-          merged[idx] = seed;
         }
       });
       return merged;
@@ -765,6 +767,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!saved) return initialInfoviDeclaraciones;
     try {
       const parsed = JSON.parse(saved) as InfoviDeclaracion[];
+      if (!Array.isArray(parsed)) return initialInfoviDeclaraciones;
       const merged = [...parsed];
       initialInfoviDeclaraciones.forEach((seed) => {
         const idx = merged.findIndex(
@@ -774,8 +777,6 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         );
         if (idx === -1) {
           merged.push(seed);
-        } else if (!merged[idx].confirmadaPresentada && merged[idx].origenDatos !== 'importada_pdf') {
-          merged[idx] = seed;
         }
       });
       return sanitizeUnopened(merged);
@@ -787,12 +788,15 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Cloud Sync refs & state
   const initialDirtyIds = readStoredJson<DirtyIdsMap>(`${STORAGE_KEY}_dirty_ids`, {});
   const initialPendingDeletes = readStoredJson<DirtyIdsMap>(`${STORAGE_KEY}_pending_deletes`, {});
+  const initialKnownSyncedIds = readStoredJson<DirtyIdsMap>(`${STORAGE_KEY}_known_synced_ids`, {});
 
   const dirtyIdsRef = useRef<DirtyIdsMap>(initialDirtyIds);
   const pendingDeletesRef = useRef<DirtyIdsMap>(initialPendingDeletes);
+  const knownSyncedIdsRef = useRef<DirtyIdsMap>(initialKnownSyncedIds);
   const isSyncingRef = useRef(false);
   const pendingResyncRef = useRef(false);
   const hasStartedInitialSyncRef = useRef(false);
+  const hasCheckedIdbRecoveryRef = useRef(false);
   const prevSnapshotRef = useRef<SerializedSnapshot | null>(null);
   const currentStateRef = useRef<WineryDatabaseState | null>(null);
 
@@ -810,9 +814,27 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const lastSyncAtRef = useRef<string | null>(localStorage.getItem(`${STORAGE_KEY}_last_sync`));
   const [syncError, setSyncError] = useState<string | null>(null);
 
+  const persistKnownSyncedIds = useCallback(() => {
+    try {
+      localStorage.setItem(
+        `${STORAGE_KEY}_known_synced_ids`,
+        JSON.stringify(knownSyncedIdsRef.current)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
   const persistDirtyQueues = useCallback(() => {
-    localStorage.setItem(`${STORAGE_KEY}_dirty_ids`, JSON.stringify(dirtyIdsRef.current));
-    localStorage.setItem(`${STORAGE_KEY}_pending_deletes`, JSON.stringify(pendingDeletesRef.current));
+    try {
+      localStorage.setItem(`${STORAGE_KEY}_dirty_ids`, JSON.stringify(dirtyIdsRef.current));
+      localStorage.setItem(
+        `${STORAGE_KEY}_pending_deletes`,
+        JSON.stringify(pendingDeletesRef.current)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
     const pending =
       hasAnyMapEntries(dirtyIdsRef.current) || hasAnyMapEntries(pendingDeletesRef.current);
     setHasPendingSync(pending);
@@ -839,9 +861,55 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [persistDirtyQueues]
   );
 
+  const hasOperationalRecords = useCallback(
+    (s: WineryDatabaseState): boolean =>
+      s.parcelas.length > 0 ||
+      s.entradasUva.length > 0 ||
+      s.elaboraciones.length > 0 ||
+      s.embotellados.length > 0 ||
+      s.salidas.length > 0 ||
+      s.insumosMovimientos.length > 0 ||
+      s.analiticas.length > 0 ||
+      s.appccAgua.length > 0 ||
+      s.appccLimpieza.length > 0 ||
+      s.appccResiduos.length > 0 ||
+      s.appccPlagasMant.length > 0 ||
+      s.appccProveedores.length > 0 ||
+      s.appccIncidencias.length > 0 ||
+      s.aeatMateriasPrimas.length > 0 ||
+      s.aeatProductoElaborado.length > 0 ||
+      s.mrL1Entradas.length > 0 ||
+      s.mrL1Salidas.length > 0 ||
+      s.mrL2Entradas.length > 0 ||
+      s.mrL2Salidas.length > 0 ||
+      s.mrL3Movimientos.length > 0 ||
+      s.mrL4Practicas.length > 0 ||
+      s.mrL5Procesos.length > 0,
+    []
+  );
+
+  const hasCustomDataOrConfig = useCallback(
+    (s: WineryDatabaseState): boolean =>
+      hasOperationalRecords(s) ||
+      s.depositos.some((d) => d.litrosActuales > 0 || (d.vinoNombre || '').trim().length > 0) ||
+      Boolean(
+        s.bodegaConfig.cifNif?.trim() ||
+          s.bodegaConfig.numeroRegistroVitivinicola?.trim() ||
+          s.bodegaConfig.direccion?.trim() ||
+          s.bodegaConfig.responsableTecnico?.trim()
+      ),
+    [hasOperationalRecords]
+  );
+
   const applyRemoteState = useCallback(
-    (remote: WineryDatabaseState, missingOptionalTables?: SyncTableName[]) => {
-      const normalizedDepositos = remote.depositos.map((d, idx) => {
+    (
+      remote: WineryDatabaseState,
+      missingOptionalTables?: SyncTableName[],
+      remoteFlags?: RemoteSyncFlags
+    ) => {
+      const prevLocal = currentStateRef.current;
+
+      const normalizedRemoteDepositos = remote.depositos.map((d, idx) => {
         const baseMatch = initialDepositos.find((b) => b.id === d.id);
         return {
           ...d,
@@ -859,8 +927,190 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       });
 
-      const normalizedEmbotellados = remote.embotellados.map((emb) => {
-        const totalSalidasParaEsteLote = remote.salidas
+      const preservedUnsynced: DirtyIdsMap = {};
+      const markPreserved = (table: SyncTableName, id: string) => {
+        const list = preservedUnsynced[table] || [];
+        if (!list.includes(id)) preservedUnsynced[table] = [...list, id];
+      };
+
+      // Merge remote array with any local records never confirmed in Supabase (not in knownSyncedIds)
+      const mergeWithUnsyncedLocal = <T extends { id: string }>(
+        table: SyncTableName,
+        localArr: T[] | undefined,
+        remoteArr: T[]
+      ): T[] => {
+        const remoteIds = new Set(remoteArr.map((r) => r.id));
+        const knownSet = new Set(knownSyncedIdsRef.current[table] || []);
+        const pendingDelSet = new Set(pendingDeletesRef.current[table] || []);
+        const extras: T[] = [];
+        (localArr || []).forEach((item) => {
+          if (!remoteIds.has(item.id) && !pendingDelSet.has(item.id) && !knownSet.has(item.id)) {
+            extras.push(item);
+            markPreserved(table, item.id);
+          }
+        });
+        knownSyncedIdsRef.current[table] = remoteArr.map((r) => r.id);
+        return extras.length > 0 ? [...extras, ...remoteArr] : remoteArr;
+      };
+
+      const mergedParcelas = mergeWithUnsyncedLocal('parcelas', prevLocal?.parcelas, remote.parcelas);
+      const mergedEntradas = mergeWithUnsyncedLocal(
+        'entradas_uva',
+        prevLocal?.entradasUva,
+        remote.entradasUva
+      );
+      const mergedElaboraciones = mergeWithUnsyncedLocal(
+        'elaboraciones',
+        prevLocal?.elaboraciones,
+        remote.elaboraciones
+      );
+      const mergedEmbotelladosRaw = mergeWithUnsyncedLocal(
+        'embotellados',
+        prevLocal?.embotellados,
+        remote.embotellados
+      );
+      const mergedSalidas = mergeWithUnsyncedLocal('salidas', prevLocal?.salidas, remote.salidas);
+      const mergedInsumos = mergeWithUnsyncedLocal(
+        'insumos_movimientos',
+        prevLocal?.insumosMovimientos,
+        remote.insumosMovimientos
+      );
+      const mergedAnaliticas = mergeWithUnsyncedLocal(
+        'analiticas',
+        prevLocal?.analiticas,
+        remote.analiticas
+      );
+      const mergedAppccAgua = mergeWithUnsyncedLocal(
+        'appcc_agua',
+        prevLocal?.appccAgua,
+        remote.appccAgua
+      );
+      const mergedAppccLimpieza = mergeWithUnsyncedLocal(
+        'appcc_limpieza',
+        prevLocal?.appccLimpieza,
+        remote.appccLimpieza
+      );
+      const mergedAppccResiduos = mergeWithUnsyncedLocal(
+        'appcc_residuos',
+        prevLocal?.appccResiduos,
+        remote.appccResiduos
+      );
+      const mergedAppccPlagas = mergeWithUnsyncedLocal(
+        'appcc_plagas_mantenimiento',
+        prevLocal?.appccPlagasMant,
+        remote.appccPlagasMant
+      );
+      const mergedAppccProveedores = mergeWithUnsyncedLocal(
+        'appcc_proveedores',
+        prevLocal?.appccProveedores,
+        remote.appccProveedores
+      );
+      const mergedAppccIncidencias = mergeWithUnsyncedLocal(
+        'appcc_incidencias',
+        prevLocal?.appccIncidencias,
+        remote.appccIncidencias
+      );
+      const mergedAeatMp = mergeWithUnsyncedLocal(
+        'aeat_materias_primas',
+        prevLocal?.aeatMateriasPrimas,
+        remote.aeatMateriasPrimas
+      );
+      const mergedAeatPe = mergeWithUnsyncedLocal(
+        'aeat_producto_elaborado',
+        prevLocal?.aeatProductoElaborado,
+        remote.aeatProductoElaborado
+      );
+      const mergedMrL1Ent = mergeWithUnsyncedLocal(
+        'mr_l1_entradas',
+        prevLocal?.mrL1Entradas,
+        remote.mrL1Entradas
+      );
+      const mergedMrL1Sal = mergeWithUnsyncedLocal(
+        'mr_l1_salidas',
+        prevLocal?.mrL1Salidas,
+        remote.mrL1Salidas
+      );
+      const mergedMrL2Ent = mergeWithUnsyncedLocal(
+        'mr_l2_entradas',
+        prevLocal?.mrL2Entradas,
+        remote.mrL2Entradas
+      );
+      const mergedMrL2Sal = mergeWithUnsyncedLocal(
+        'mr_l2_salidas',
+        prevLocal?.mrL2Salidas,
+        remote.mrL2Salidas
+      );
+      const mergedMrL3Mov = mergeWithUnsyncedLocal(
+        'mr_l3_movimientos',
+        prevLocal?.mrL3Movimientos,
+        remote.mrL3Movimientos
+      );
+      const mergedMrL4 = mergeWithUnsyncedLocal(
+        'mr_l4_practicas',
+        prevLocal?.mrL4Practicas,
+        remote.mrL4Practicas
+      );
+      const mergedMrL5 = mergeWithUnsyncedLocal(
+        'mr_l5_procesos',
+        prevLocal?.mrL5Procesos,
+        remote.mrL5Procesos
+      );
+
+      const applyFogga = !missingOptionalTables?.includes('fogga_declaraciones');
+      const applyInfovi = !missingOptionalTables?.includes('infovi_declaraciones');
+
+      const mergedFogga = applyFogga
+        ? mergeWithUnsyncedLocal(
+            'fogga_declaraciones',
+            prevLocal?.foggaDeclaraciones,
+            remote.foggaDeclaraciones
+          )
+        : prevLocal?.foggaDeclaraciones ?? [];
+
+      const mergedInfovi = applyInfovi
+        ? mergeWithUnsyncedLocal(
+            'infovi_declaraciones',
+            prevLocal?.infoviDeclaraciones,
+            remote.infoviDeclaraciones
+          )
+        : prevLocal?.infoviDeclaraciones ?? [];
+
+      const useRemoteDepositos = !remoteFlags || remoteFlags.hasDepositos;
+      const finalDepositos = useRemoteDepositos
+        ? mergeWithUnsyncedLocal('depositos', prevLocal?.depositos, normalizedRemoteDepositos)
+        : prevLocal?.depositos ?? normalizedRemoteDepositos;
+
+      const useRemoteConfig =
+        !remoteFlags ||
+        remoteFlags.hasConfig ||
+        !prevLocal ||
+        JSON.stringify(prevLocal.bodegaConfig) === JSON.stringify(initialBodegaConfig);
+      const finalConfig = useRemoteConfig ? remote.bodegaConfig : prevLocal.bodegaConfig;
+      if (!useRemoteConfig) markPreserved('bodega_config', 'default');
+
+      const finalAeatSuma =
+        !remoteFlags || remoteFlags.hasAeatSuma || !prevLocal
+          ? remote.aeatSumaAnterior
+          : prevLocal.aeatSumaAnterior;
+      const finalMrL1SumaEnt =
+        !remoteFlags || remoteFlags.hasMrL1SumaEntradas || !prevLocal
+          ? remote.mrL1SumaEntradas
+          : prevLocal.mrL1SumaEntradas;
+      const finalMrL1SumaSal =
+        !remoteFlags || remoteFlags.hasMrL1SumaSalidas || !prevLocal
+          ? remote.mrL1SumaSalidas
+          : prevLocal.mrL1SumaSalidas;
+      const finalMrL2Suma =
+        !remoteFlags || remoteFlags.hasMrL2Suma || !prevLocal
+          ? remote.mrL2SumaAnterior
+          : prevLocal.mrL2SumaAnterior;
+      const finalMrL3Suma =
+        !remoteFlags || remoteFlags.hasMrL3Suma || !prevLocal
+          ? remote.mrL3SumaAnterior
+          : prevLocal.mrL3SumaAnterior;
+
+      const normalizedEmbotellados = mergedEmbotelladosRaw.map((emb) => {
+        const totalSalidasParaEsteLote = mergedSalidas
           .filter((s) => s.lote === emb.lote || s.embotelladoId === emb.id)
           .reduce((sum, s) => sum + s.cantidadBotellas, 0);
         const disponible = Math.max(0, emb.cantidadBotellas075 - totalSalidasParaEsteLote);
@@ -869,21 +1119,49 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           : { ...emb, botellasDisponibles: disponible };
       });
 
-      const applyFogga = !missingOptionalTables?.includes('fogga_declaraciones');
-      const applyInfovi = !missingOptionalTables?.includes('infovi_declaraciones');
-      const prevLocal = currentStateRef.current;
+      persistKnownSyncedIds();
 
       const appliedState: WineryDatabaseState = {
-        ...remote,
-        depositos: normalizedDepositos,
+        bodegaConfig: finalConfig,
+        parcelas: mergedParcelas,
+        depositos: finalDepositos,
+        entradasUva: mergedEntradas,
+        elaboraciones: mergedElaboraciones,
         embotellados: normalizedEmbotellados,
-        foggaDeclaraciones: applyFogga
-          ? remote.foggaDeclaraciones
-          : prevLocal?.foggaDeclaraciones ?? [],
-        infoviDeclaraciones: applyInfovi
-          ? remote.infoviDeclaraciones
-          : prevLocal?.infoviDeclaraciones ?? [],
+        salidas: mergedSalidas,
+        insumosMovimientos: mergedInsumos,
+        analiticas: mergedAnaliticas,
+        appccAgua: mergedAppccAgua,
+        appccLimpieza: mergedAppccLimpieza,
+        appccResiduos: mergedAppccResiduos,
+        appccPlagasMant: mergedAppccPlagas,
+        appccProveedores: mergedAppccProveedores,
+        appccIncidencias: mergedAppccIncidencias,
+        aeatSumaAnterior: finalAeatSuma,
+        aeatMateriasPrimas: mergedAeatMp,
+        aeatProductoElaborado: mergedAeatPe,
+        mrL1SumaEntradas: finalMrL1SumaEnt,
+        mrL1SumaSalidas: finalMrL1SumaSal,
+        mrL1Entradas: mergedMrL1Ent,
+        mrL1Salidas: mergedMrL1Sal,
+        mrL2SumaAnterior: finalMrL2Suma,
+        mrL2Entradas: mergedMrL2Ent,
+        mrL2Salidas: mergedMrL2Sal,
+        mrL3SumaAnterior: finalMrL3Suma,
+        mrL3Movimientos: mergedMrL3Mov,
+        mrL4Practicas: mergedMrL4,
+        mrL5Procesos: mergedMrL5,
+        foggaDeclaraciones: mergedFogga,
+        infoviDeclaraciones: mergedInfovi,
       };
+
+      // Queue any preserved local-only records so they upload cleanly to Supabase
+      (Object.keys(preservedUnsynced) as SyncTableName[]).forEach((tbl) => {
+        const ids = preservedUnsynced[tbl];
+        if (ids?.length) {
+          markRecordsDirty(tbl, ids);
+        }
+      });
 
       const nextRemoteSnap = buildSerializedSnapshot(appliedState);
       const prevSnap = prevSnapshotRef.current;
@@ -911,71 +1189,59 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
+      // Rolling local safety snapshot before applying remote state updates
+      if (prevLocal && hasOperationalRecords(prevLocal)) {
+        try {
+          localStorage.setItem(
+            `${STORAGE_KEY}_pre_sync_backup`,
+            JSON.stringify({ savedAt: new Date().toISOString(), state: prevLocal })
+          );
+        } catch {
+          // Ignore quota limits
+        }
+      }
+
       prevSnapshotRef.current = nextRemoteSnap;
       currentStateRef.current = appliedState;
 
-      setBodegaConfig(remote.bodegaConfig);
-      setParcelas(remote.parcelas);
-      setDepositos(normalizedDepositos);
-      setEntradasUva(remote.entradasUva);
-      setElaboraciones(remote.elaboraciones);
-      setEmbotellados(normalizedEmbotellados);
-      setSalidas(remote.salidas);
-      setInsumosMovimientos(remote.insumosMovimientos);
-      setAnaliticas(remote.analiticas);
-      setAppccAgua(remote.appccAgua);
-      setAppccLimpieza(remote.appccLimpieza);
-      setAppccResiduos(remote.appccResiduos);
-      setAppccPlagasMant(remote.appccPlagasMant);
-      setAppccProveedores(remote.appccProveedores);
-      setAppccIncidencias(remote.appccIncidencias);
-      setAeatSumaAnterior(remote.aeatSumaAnterior);
-      setAeatMateriasPrimas(remote.aeatMateriasPrimas);
-      setAeatProductoElaborado(remote.aeatProductoElaborado);
-      setMrL1SumaEntradas(remote.mrL1SumaEntradas);
-      setMrL1SumaSalidas(remote.mrL1SumaSalidas);
-      setMrL1Entradas(remote.mrL1Entradas);
-      setMrL1Salidas(remote.mrL1Salidas);
-      setMrL2SumaAnterior(remote.mrL2SumaAnterior);
-      setMrL2Entradas(remote.mrL2Entradas);
-      setMrL2Salidas(remote.mrL2Salidas);
-      setMrL3SumaAnterior(remote.mrL3SumaAnterior);
-      setMrL3Movimientos(remote.mrL3Movimientos);
-      setMrL4Practicas(remote.mrL4Practicas);
-      setMrL5Procesos(remote.mrL5Procesos);
+      setBodegaConfig(appliedState.bodegaConfig);
+      setParcelas(appliedState.parcelas);
+      setDepositos(appliedState.depositos);
+      setEntradasUva(appliedState.entradasUva);
+      setElaboraciones(appliedState.elaboraciones);
+      setEmbotellados(appliedState.embotellados);
+      setSalidas(appliedState.salidas);
+      setInsumosMovimientos(appliedState.insumosMovimientos);
+      setAnaliticas(appliedState.analiticas);
+      setAppccAgua(appliedState.appccAgua);
+      setAppccLimpieza(appliedState.appccLimpieza);
+      setAppccResiduos(appliedState.appccResiduos);
+      setAppccPlagasMant(appliedState.appccPlagasMant);
+      setAppccProveedores(appliedState.appccProveedores);
+      setAppccIncidencias(appliedState.appccIncidencias);
+      setAeatSumaAnterior(appliedState.aeatSumaAnterior);
+      setAeatMateriasPrimas(appliedState.aeatMateriasPrimas);
+      setAeatProductoElaborado(appliedState.aeatProductoElaborado);
+      setMrL1SumaEntradas(appliedState.mrL1SumaEntradas);
+      setMrL1SumaSalidas(appliedState.mrL1SumaSalidas);
+      setMrL1Entradas(appliedState.mrL1Entradas);
+      setMrL1Salidas(appliedState.mrL1Salidas);
+      setMrL2SumaAnterior(appliedState.mrL2SumaAnterior);
+      setMrL2Entradas(appliedState.mrL2Entradas);
+      setMrL2Salidas(appliedState.mrL2Salidas);
+      setMrL3SumaAnterior(appliedState.mrL3SumaAnterior);
+      setMrL3Movimientos(appliedState.mrL3Movimientos);
+      setMrL4Practicas(appliedState.mrL4Practicas);
+      setMrL5Procesos(appliedState.mrL5Procesos);
       if (applyFogga) {
-        setFoggaDeclaraciones(remote.foggaDeclaraciones);
+        setFoggaDeclaraciones(appliedState.foggaDeclaraciones);
       }
       if (applyInfovi) {
-        setInfoviDeclaraciones(remote.infoviDeclaraciones);
+        setInfoviDeclaraciones(appliedState.infoviDeclaraciones);
       }
     },
-    []
+    [hasOperationalRecords, markRecordsDirty, persistKnownSyncedIds]
   );
-
-  const hasOperationalRecords = (s: WineryDatabaseState): boolean =>
-    s.parcelas.length > 0 ||
-    s.entradasUva.length > 0 ||
-    s.elaboraciones.length > 0 ||
-    s.embotellados.length > 0 ||
-    s.salidas.length > 0 ||
-    s.insumosMovimientos.length > 0 ||
-    s.analiticas.length > 0 ||
-    s.appccAgua.length > 0 ||
-    s.appccLimpieza.length > 0 ||
-    s.appccResiduos.length > 0 ||
-    s.appccPlagasMant.length > 0 ||
-    s.appccProveedores.length > 0 ||
-    s.appccIncidencias.length > 0 ||
-    s.aeatMateriasPrimas.length > 0 ||
-    s.aeatProductoElaborado.length > 0 ||
-    s.mrL1Entradas.length > 0 ||
-    s.mrL1Salidas.length > 0 ||
-    s.mrL2Entradas.length > 0 ||
-    s.mrL2Salidas.length > 0 ||
-    s.mrL3Movimientos.length > 0 ||
-    s.mrL4Practicas.length > 0 ||
-    s.mrL5Procesos.length > 0;
 
   const queueExistingOperationalRecordsForSync = useCallback(
     (s: WineryDatabaseState) => {
@@ -1002,13 +1268,19 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       addAll('appcc_incidencias', s.appccIncidencias.map((x) => x.id));
       addAll('aeat_materias_primas', s.aeatMateriasPrimas.map((x) => x.id));
       addAll('aeat_producto_elaborado', s.aeatProductoElaborado.map((x) => x.id));
+      addAll('aeat_materias_primas_sumas', ['default']);
+      addAll('mr_l1_sumas', ['entradas', 'salidas']);
       addAll('mr_l1_entradas', s.mrL1Entradas.map((x) => x.id));
       addAll('mr_l1_salidas', s.mrL1Salidas.map((x) => x.id));
+      addAll('mr_l2_sumas', ['default']);
       addAll('mr_l2_entradas', s.mrL2Entradas.map((x) => x.id));
       addAll('mr_l2_salidas', s.mrL2Salidas.map((x) => x.id));
+      addAll('mr_l3_sumas', ['default']);
       addAll('mr_l3_movimientos', s.mrL3Movimientos.map((x) => x.id));
       addAll('mr_l4_practicas', s.mrL4Practicas.map((x) => x.id));
       addAll('mr_l5_procesos', s.mrL5Procesos.map((x) => x.id));
+      addAll('fogga_declaraciones', s.foggaDeclaraciones.map((x) => x.id));
+      addAll('infovi_declaraciones', s.infoviDeclaraciones.map((x) => x.id));
       addAll('bodega_config', ['default']);
       persistDirtyQueues();
     },
@@ -1066,24 +1338,42 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             return false;
           }
 
-          // Clear only pushed IDs (preserve any new edits performed during async flight)
+          // Clear pushed IDs & record them in knownSyncedIdsRef
           SYNC_TABLES.forEach((t) => {
-            if (forceAll) {
+            if (forceAll && currentStateRef.current) {
               dirtyIdsRef.current[t] = [];
               pendingDeletesRef.current[t] = [];
+              const snapNow = buildSerializedSnapshot(currentStateRef.current);
+              const allIds = snapNow.arrays[t] ? Array.from(snapNow.arrays[t]!.keys()) : [];
+              if (allIds.length > 0) {
+                knownSyncedIdsRef.current[t] = allIds;
+              }
             } else {
-              const pushedUpserts = new Set(snapshotDirty[t] || []);
-              const pushedDeletes = new Set(snapshotDeletes[t] || []);
+              const pushedUpserts = snapshotDirty[t] || [];
+              const pushedDeletes = snapshotDeletes[t] || [];
+              const pushedUpsertSet = new Set(pushedUpserts);
+              const pushedDeleteSet = new Set(pushedDeletes);
+              if (pushedUpserts.length > 0) {
+                const known = new Set(knownSyncedIdsRef.current[t] || []);
+                pushedUpserts.forEach((id) => known.add(id));
+                knownSyncedIdsRef.current[t] = Array.from(known);
+              }
+              if (pushedDeletes.length > 0 && knownSyncedIdsRef.current[t]?.length) {
+                knownSyncedIdsRef.current[t] = knownSyncedIdsRef.current[t]!.filter(
+                  (id) => !pushedDeleteSet.has(id)
+                );
+              }
               if (dirtyIdsRef.current[t]?.length) {
-                dirtyIdsRef.current[t] = dirtyIdsRef.current[t]!.filter((id) => !pushedUpserts.has(id));
+                dirtyIdsRef.current[t] = dirtyIdsRef.current[t]!.filter((id) => !pushedUpsertSet.has(id));
               }
               if (pendingDeletesRef.current[t]?.length) {
                 pendingDeletesRef.current[t] = pendingDeletesRef.current[t]!.filter(
-                  (id) => !pushedDeletes.has(id)
+                  (id) => !pushedDeleteSet.has(id)
                 );
               }
             }
           });
+          persistKnownSyncedIds();
           persistDirtyQueues();
         }
 
@@ -1094,17 +1384,19 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
 
-        // First-sync protection: never overwrite existing unsynced offline records if remote DB is empty
+        // Protection against overwriting local saved data when remote DB is empty
+        // (even if lastSyncAt was set in an earlier session or after recreating Supabase SQL)
         const localLive = currentStateRef.current;
         if (
-          !lastSyncAtRef.current &&
           localLive &&
           pullRes.state &&
-          hasOperationalRecords(localLive) &&
-          !hasOperationalRecords(pullRes.state)
+          hasCustomDataOrConfig(localLive) &&
+          !hasCustomDataOrConfig(pullRes.state)
         ) {
           queueExistingOperationalRecordsForSync(localLive);
-          pendingResyncRef.current = true;
+          if (!hasChanges) {
+            pendingResyncRef.current = true;
+          }
           setSyncStatus('pending');
           return true;
         }
@@ -1113,15 +1405,25 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           hasAnyMapEntries(dirtyIdsRef.current) || hasAnyMapEntries(pendingDeletesRef.current);
 
         if (pullRes.state && !stillDirty) {
-          applyRemoteState(pullRes.state, pullRes.missingOptionalTables);
+          applyRemoteState(pullRes.state, pullRes.missingOptionalTables, pullRes.remoteFlags);
+        }
+
+        const stillDirtyAfterMerge =
+          hasAnyMapEntries(dirtyIdsRef.current) || hasAnyMapEntries(pendingDeletesRef.current);
+        if (stillDirtyAfterMerge && !hasChanges) {
+          pendingResyncRef.current = true;
         }
 
         const nowIso = new Date().toISOString();
         lastSyncAtRef.current = nowIso;
         setLastSyncAt(nowIso);
-        localStorage.setItem(`${STORAGE_KEY}_last_sync`, nowIso);
+        try {
+          localStorage.setItem(`${STORAGE_KEY}_last_sync`, nowIso);
+        } catch {
+          // Ignore quota limits
+        }
         setSyncError(null);
-        setSyncStatus(stillDirty ? 'pending' : 'synced');
+        setSyncStatus(stillDirtyAfterMerge ? 'pending' : 'synced');
         return true;
       } finally {
         isSyncingRef.current = false;
@@ -1133,7 +1435,13 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     },
-    [applyRemoteState, persistDirtyQueues, queueExistingOperationalRecordsForSync]
+    [
+      applyRemoteState,
+      hasCustomDataOrConfig,
+      persistDirtyQueues,
+      persistKnownSyncedIds,
+      queueExistingOperationalRecordsForSync,
+    ]
   );
 
   // Persist to localStorage & track per-record dirty diffs for Supabase sync
@@ -1174,43 +1482,51 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     currentStateRef.current = stateObj;
 
-    localStorage.setItem(`${STORAGE_KEY}_config`, JSON.stringify(bodegaConfig));
-    localStorage.setItem(`${STORAGE_KEY}_parcelas`, JSON.stringify(parcelas));
-    localStorage.setItem(`${STORAGE_KEY}_depositos`, JSON.stringify(depositos));
-    localStorage.setItem(`${STORAGE_KEY}_entradas`, JSON.stringify(entradasUva));
-    localStorage.setItem(`${STORAGE_KEY}_elaboraciones`, JSON.stringify(elaboraciones));
-    localStorage.setItem(`${STORAGE_KEY}_embotellados`, JSON.stringify(embotellados));
-    localStorage.setItem(`${STORAGE_KEY}_salidas`, JSON.stringify(salidas));
-    localStorage.setItem(`${STORAGE_KEY}_insumos`, JSON.stringify(insumosMovimientos));
-    localStorage.setItem(`${STORAGE_KEY}_analiticas`, JSON.stringify(analiticas));
-    localStorage.setItem(`${STORAGE_KEY}_appcc_agua`, JSON.stringify(appccAgua));
-    localStorage.setItem(`${STORAGE_KEY}_appcc_limpieza`, JSON.stringify(appccLimpieza));
-    localStorage.setItem(`${STORAGE_KEY}_appcc_residuos`, JSON.stringify(appccResiduos));
-    localStorage.setItem(`${STORAGE_KEY}_appcc_plagas_mant`, JSON.stringify(appccPlagasMant));
-    localStorage.setItem(`${STORAGE_KEY}_appcc_proveedores`, JSON.stringify(appccProveedores));
-    localStorage.setItem(`${STORAGE_KEY}_appcc_incidencias`, JSON.stringify(appccIncidencias));
-    localStorage.setItem(`${STORAGE_KEY}_aeat_mp_suma`, JSON.stringify(aeatSumaAnterior));
-    localStorage.setItem(`${STORAGE_KEY}_aeat_mp`, JSON.stringify(aeatMateriasPrimas));
-    localStorage.setItem(`${STORAGE_KEY}_aeat_pe`, JSON.stringify(aeatProductoElaborado));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l1_suma_ent`, JSON.stringify(mrL1SumaEntradas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l1_suma_sal`, JSON.stringify(mrL1SumaSalidas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l1_ent`, JSON.stringify(mrL1Entradas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l1_sal`, JSON.stringify(mrL1Salidas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l2_suma`, JSON.stringify(mrL2SumaAnterior));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l2_ent`, JSON.stringify(mrL2Entradas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l2_sal`, JSON.stringify(mrL2Salidas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l3_suma`, JSON.stringify(mrL3SumaAnterior));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l3_mov`, JSON.stringify(mrL3Movimientos));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l4_pract`, JSON.stringify(mrL4Practicas));
-    localStorage.setItem(`${STORAGE_KEY}_mr_l5_proc`, JSON.stringify(mrL5Procesos));
-    localStorage.setItem(`${STORAGE_KEY}_fogga`, JSON.stringify(foggaDeclaraciones));
-    localStorage.setItem(`${STORAGE_KEY}_infovi`, JSON.stringify(infoviDeclaraciones));
+    try {
+      localStorage.setItem(`${STORAGE_KEY}_config`, JSON.stringify(bodegaConfig));
+      localStorage.setItem(`${STORAGE_KEY}_parcelas`, JSON.stringify(parcelas));
+      localStorage.setItem(`${STORAGE_KEY}_depositos`, JSON.stringify(depositos));
+      localStorage.setItem(`${STORAGE_KEY}_entradas`, JSON.stringify(entradasUva));
+      localStorage.setItem(`${STORAGE_KEY}_elaboraciones`, JSON.stringify(elaboraciones));
+      localStorage.setItem(`${STORAGE_KEY}_embotellados`, JSON.stringify(embotellados));
+      localStorage.setItem(`${STORAGE_KEY}_salidas`, JSON.stringify(salidas));
+      localStorage.setItem(`${STORAGE_KEY}_insumos`, JSON.stringify(insumosMovimientos));
+      localStorage.setItem(`${STORAGE_KEY}_analiticas`, JSON.stringify(analiticas));
+      localStorage.setItem(`${STORAGE_KEY}_appcc_agua`, JSON.stringify(appccAgua));
+      localStorage.setItem(`${STORAGE_KEY}_appcc_limpieza`, JSON.stringify(appccLimpieza));
+      localStorage.setItem(`${STORAGE_KEY}_appcc_residuos`, JSON.stringify(appccResiduos));
+      localStorage.setItem(`${STORAGE_KEY}_appcc_plagas_mant`, JSON.stringify(appccPlagasMant));
+      localStorage.setItem(`${STORAGE_KEY}_appcc_proveedores`, JSON.stringify(appccProveedores));
+      localStorage.setItem(`${STORAGE_KEY}_appcc_incidencias`, JSON.stringify(appccIncidencias));
+      localStorage.setItem(`${STORAGE_KEY}_aeat_mp_suma`, JSON.stringify(aeatSumaAnterior));
+      localStorage.setItem(`${STORAGE_KEY}_aeat_mp`, JSON.stringify(aeatMateriasPrimas));
+      localStorage.setItem(`${STORAGE_KEY}_aeat_pe`, JSON.stringify(aeatProductoElaborado));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l1_suma_ent`, JSON.stringify(mrL1SumaEntradas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l1_suma_sal`, JSON.stringify(mrL1SumaSalidas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l1_ent`, JSON.stringify(mrL1Entradas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l1_sal`, JSON.stringify(mrL1Salidas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l2_suma`, JSON.stringify(mrL2SumaAnterior));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l2_ent`, JSON.stringify(mrL2Entradas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l2_sal`, JSON.stringify(mrL2Salidas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l3_suma`, JSON.stringify(mrL3SumaAnterior));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l3_mov`, JSON.stringify(mrL3Movimientos));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l4_pract`, JSON.stringify(mrL4Practicas));
+      localStorage.setItem(`${STORAGE_KEY}_mr_l5_proc`, JSON.stringify(mrL5Procesos));
+      localStorage.setItem(`${STORAGE_KEY}_fogga`, JSON.stringify(foggaDeclaraciones));
+      localStorage.setItem(`${STORAGE_KEY}_infovi`, JSON.stringify(infoviDeclaraciones));
+    } catch {
+      // Ignore storage quota limits
+    }
+
+    if (hasCustomDataOrConfig(stateObj)) {
+      void saveIdbSafetySnapshot(stateObj);
+    }
 
     const nextSnap = buildSerializedSnapshot(stateObj);
 
     if (!prevSnapshotRef.current) {
       prevSnapshotRef.current = nextSnap;
-      if (!lastSyncAtRef.current && hasOperationalRecords(stateObj)) {
+      if (!lastSyncAtRef.current && hasCustomDataOrConfig(stateObj)) {
         queueExistingOperationalRecordsForSync(stateObj);
       }
       return;
@@ -1330,16 +1646,52 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => clearTimeout(timer);
   }, [hasPendingSync, syncWithCloud, bodegaConfig, parcelas, depositos, entradasUva, elaboraciones, embotellados, salidas, insumosMovimientos, analiticas, appccAgua, appccLimpieza, appccResiduos, appccPlagasMant, appccProveedores, appccIncidencias, aeatSumaAnterior, aeatMateriasPrimas, aeatProductoElaborado, mrL1SumaEntradas, mrL1SumaSalidas, mrL1Entradas, mrL1Salidas, mrL2SumaAnterior, mrL2Entradas, mrL2Salidas, mrL3SumaAnterior, mrL3Movimientos, mrL4Practicas, mrL5Procesos, foggaDeclaraciones, infoviDeclaraciones]);
 
-  // Initial cloud sync only once when starting the app (manual sync + 3-minute inactivity handle the rest)
+  // Flush pending local changes immediately if user closes/reloads/hides app before 3-min timer
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) return;
-    if (hasStartedInitialSyncRef.current) return;
-    hasStartedInitialSyncRef.current = true;
+    if (!hasPendingSync || !isSupabaseConfigured) return;
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden' && navigator.onLine) {
+        void syncWithCloud(false);
+      }
+    };
+    const handlePageHide = () => {
+      if (navigator.onLine) {
+        void syncWithCloud(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [hasPendingSync, syncWithCloud]);
 
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      void syncWithCloud(false);
-    }
-  }, [syncWithCloud]);
+  // Recover from IndexedDB backup if localStorage started empty on this origin, then run initial cloud sync
+  useEffect(() => {
+    if (hasCheckedIdbRecoveryRef.current) return;
+    hasCheckedIdbRecoveryRef.current = true;
+
+    const bootstrap = async () => {
+      const liveNow = currentStateRef.current;
+      if (liveNow && !hasCustomDataOrConfig(liveNow)) {
+        const idbState = await loadIdbSafetySnapshot();
+        if (idbState && hasCustomDataOrConfig(idbState)) {
+          applyRemoteState(idbState);
+          queueExistingOperationalRecordsForSync(idbState);
+        }
+      }
+
+      if (isSupabaseConfigured && supabase && !hasStartedInitialSyncRef.current) {
+        hasStartedInitialSyncRef.current = true;
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          void syncWithCloud(false);
+        }
+      }
+    };
+
+    void bootstrap();
+  }, [applyRemoteState, hasCustomDataOrConfig, queueExistingOperationalRecordsForSync, syncWithCloud]);
 
   // Dynamic stock calculation for packaging supplies (Insumos)
   const insumoStockSummary = useMemo<InsumoStockSummary>(() => {
@@ -1638,6 +1990,45 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }));
   };
 
+  const buildElaboracionFromEntradaUva = (entrada: EntradaUva): ElaboracionRegistro => {
+    const tipoVino =
+      entrada.tipoVino ||
+      inferTipoVinoFromVarieties(entrada.desgloseVariedades, entrada.parcelaNombre);
+    const totalKg =
+      entrada.kgTotales ||
+      entrada.desgloseVariedades.reduce((sum, v) => sum + (v.kg || 0), 0) ||
+      1;
+    const porcentajesVariedades = entrada.desgloseVariedades.map((v) => ({
+      variedad: v.variedad,
+      porcentaje: Math.round(((v.kg || 0) / totalKg) * 100),
+    }));
+    const anada = entrada.anada || Number(entrada.fecha.slice(0, 4));
+    const isTinto = tipoVino === 'Tinto';
+    const kgRaspon = Math.round(totalKg * 0.04 * 100) / 100;
+    const kgPasta = Math.round(totalKg * 0.96 * 100) / 100;
+    const litrosMosto = getEntradaLiters(entrada);
+
+    return {
+      id: `ELAB-VEND-${entrada.id}`,
+      fecha: entrada.fecha,
+      depositoOrigenId: entrada.depositoDestinoId,
+      depositoDestinoId: entrada.depositoDestinoId,
+      destinoTipo: 'mismo_deposito',
+      cantidadLitros: isTinto ? kgPasta : litrosMosto,
+      operacionRealizada: isTinto
+        ? 'Encubado pasta (Despalillado)'
+        : 'Entrada mosto (Prensa)',
+      tipoVino,
+      anada,
+      gradoAlcoholico: entrada.gradoBaboBaume,
+      porcentajesVariedades,
+      observaciones: isTinto
+        ? `Origen: Despalillado (-4% raspón: ${kgRaspon} kg) · ${kgPasta} kg pasta · Vendimia ${entrada.id} (${entrada.parcelaNombre})`
+        : `Procedencia: Prensa · ${litrosMosto} L mosto · Vendimia ${entrada.id} (${entrada.parcelaNombre})`,
+      fechaRegistro: entrada.fechaRegistro || new Date().toISOString(),
+    };
+  };
+
   const addEntradaUva = (entradaData: Omit<EntradaUva, 'id' | 'fechaRegistro'>): EntradaUva => {
     const live = getLiveState();
     const year = new Date().getFullYear();
@@ -1649,6 +2040,9 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const nextEntradas = [newEntrada, ...live.entradasUva];
+    const tipoVinoEntrada =
+      newEntrada.tipoVino ||
+      inferTipoVinoFromVarieties(newEntrada.desgloseVariedades, newEntrada.parcelaNombre);
 
     // Automatically update the destination tank's volume, varieties and state immutably
     const nextDepositos = live.depositos.map((d) => {
@@ -1667,7 +2061,12 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           ...d,
           litrosActuales: newTotalLiters,
           anoCosecha: entradaData.anada || d.anoCosecha,
-          estado: d.estado === 'Vacío' ? ('Fermentación Alcohólica' as const) : d.estado,
+          estado:
+            d.estado === 'Vacío'
+              ? ((tipoVinoEntrada === 'Tinto'
+                  ? 'Maceración / Vendimia'
+                  : 'Fermentación Alcohólica') as Deposito['estado'])
+              : d.estado,
           variedades: updatedVars,
           ultimaOperacion: `Entrada uva vendimia (${entradaData.kgTotales} kg)`,
           fechaUltimaOperacion: entradaData.fecha,
@@ -1676,7 +2075,13 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return d;
     });
 
-    // Trigger APPCC Automático
+    // Enlace automático a tabla de Elaboración (Prensa mosto L para blancos / Despalillado -4% kg pasta para tintos)
+    const linkedElab = newEntrada.depositoDestinoId
+      ? buildElaboracionFromEntradaUva(newEntrada)
+      : null;
+    const nextElabs = linkedElab ? [linkedElab, ...live.elaboraciones] : live.elaboraciones;
+
+    // Trigger APPCC Automático (L+D + Raspón de despalillado + Bagazo de prensado si blanco/rosado)
     const responsableAppcc = live.bodegaConfig.responsableTecnico || 'Héctor Pérez Formoso';
     const autoLd = buildLimpiezaForEntradaUva(newEntrada, responsableAppcc);
     const updatedPrevLd = live.appccLimpieza.map((existing) => {
@@ -1709,8 +2114,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         )
     );
     const nextAppccLimpieza = [...nuevosLd, ...updatedPrevLd];
-    const autoRes = buildResiduoForEntradaUva(newEntrada, responsableAppcc);
-    const nextAppccResiduos = [autoRes, ...live.appccResiduos];
+    const autoResList = buildResiduosForEntradaUva(newEntrada, responsableAppcc);
+    const nextAppccResiduos = [...autoResList, ...live.appccResiduos];
 
     // Trigger AEAT Automático using fresh nextDepositos
     let nextAeatMp = live.aeatMateriasPrimas;
@@ -1745,6 +2150,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentStateRef.current = {
       ...live,
       entradasUva: nextEntradas,
+      elaboraciones: nextElabs,
       depositos: nextDepositos,
       appccLimpieza: nextAppccLimpieza,
       appccResiduos: nextAppccResiduos,
@@ -1755,6 +2161,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     setEntradasUva(nextEntradas);
+    if (linkedElab) setElaboraciones(nextElabs);
     setDepositos(nextDepositos);
     setAppccLimpieza(nextAppccLimpieza);
     setAppccResiduos(nextAppccResiduos);
@@ -1763,6 +2170,9 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setMrL1Entradas(nextMrL1Entradas);
     setMrL5Procesos(nextMrL5Procesos);
 
+    if (linkedElab) markRecordsDirty('elaboraciones', [linkedElab.id]);
+    markRecordsDirty('appcc_residuos', autoResList.map((r) => r.id));
+    markRecordsDirty('appcc_limpieza', nuevosLd.map((l) => l.id));
     markRecordsDirty('aeat_materias_primas', getChangedRecordIds(live.aeatMateriasPrimas, nextAeatMp));
     markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
     markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, nextMrL1Entradas));
@@ -1859,7 +2269,20 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
 
-    // Keep unedited APPCC L+D & regulatory records synchronized using fresh nextDepositos/nextEntradas
+    // Keep unedited APPCC L+D, APPCC Residuos, Elaboración vinculada & regulatory records synchronized
+    const linkedElabId = `ELAB-VEND-${id}`;
+    const hasLinkedElab = live.elaboraciones.some((el) => el.id === linkedElabId);
+    const rebuiltLinkedElab = mergedEntrada.depositoDestinoId
+      ? buildElaboracionFromEntradaUva(mergedEntrada)
+      : null;
+    const nextElabs = rebuiltLinkedElab
+      ? hasLinkedElab
+        ? live.elaboraciones.map((el) =>
+            el.id === linkedElabId ? { ...rebuiltLinkedElab, fechaRegistro: el.fechaRegistro } : el
+          )
+        : [rebuiltLinkedElab, ...live.elaboraciones]
+      : live.elaboraciones.filter((el) => el.id !== linkedElabId);
+
     const responsableAppcc = live.bodegaConfig.responsableTecnico || 'Héctor Pérez Formoso';
     const rebuiltLd = buildLimpiezaForEntradaUva(mergedEntrada, responsableAppcc);
     const cleanedLd = live.appccLimpieza.filter(
@@ -1875,6 +2298,12 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     );
     const nextAppccLimpieza = [...nuevosLd, ...cleanedLd];
 
+    const cleanedRes = live.appccResiduos.filter(
+      (r) => !(r.referenciaOperacionId === id && !r.editadoManualmente)
+    );
+    const rebuiltRes = buildResiduosForEntradaUva(mergedEntrada, responsableAppcc);
+    const nextAppccResiduos = [...rebuiltRes, ...cleanedRes];
+
     const nextAeatMp = syncMateriasPrimasWithEntradas(
       live.aeatMateriasPrimas,
       nextEntradas,
@@ -1885,7 +2314,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       live.aeatProductoElaborado,
       {
         entradasUva: nextEntradas,
-        elaboraciones: live.elaboraciones,
+        elaboraciones: nextElabs,
         embotellados: live.embotellados,
         salidas: live.salidas,
         depositos: nextDepositos,
@@ -1898,7 +2327,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       live.mrL1Salidas,
       {
         entradasUva: nextEntradas,
-        elaboraciones: live.elaboraciones,
+        elaboraciones: nextElabs,
         embotellados: live.embotellados,
         depositos: nextDepositos,
       },
@@ -1908,7 +2337,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       live.mrL5Procesos,
       {
         entradasUva: nextEntradas,
-        elaboraciones: live.elaboraciones,
+        elaboraciones: nextElabs,
         depositos: nextDepositos,
       },
       { addMissing: false, updateExisting: true }
@@ -1917,8 +2346,10 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentStateRef.current = {
       ...live,
       entradasUva: nextEntradas,
+      elaboraciones: nextElabs,
       depositos: nextDepositos,
       appccLimpieza: nextAppccLimpieza,
+      appccResiduos: nextAppccResiduos,
       aeatMateriasPrimas: nextAeatMp,
       aeatProductoElaborado: nextAeatPe,
       mrL1Entradas: nextMrL1Entradas,
@@ -1926,15 +2357,20 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     setEntradasUva(nextEntradas);
+    setElaboraciones(nextElabs);
     if (nextDepositos !== live.depositos) {
       setDepositos(nextDepositos);
     }
     setAppccLimpieza(nextAppccLimpieza);
+    setAppccResiduos(nextAppccResiduos);
     setAeatMateriasPrimas(nextAeatMp);
     setAeatProductoElaborado(nextAeatPe);
     setMrL1Entradas(nextMrL1Entradas);
     setMrL5Procesos(nextMrL5Procesos);
 
+    markRecordsDirty('elaboraciones', getChangedRecordIds(live.elaboraciones, nextElabs));
+    markRecordsDirty('appcc_residuos', getChangedRecordIds(live.appccResiduos, nextAppccResiduos));
+    markRecordsDirty('appcc_limpieza', getChangedRecordIds(live.appccLimpieza, nextAppccLimpieza));
     markRecordsDirty('aeat_materias_primas', getChangedRecordIds(live.aeatMateriasPrimas, nextAeatMp));
     markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
     markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, nextMrL1Entradas));
@@ -1969,6 +2405,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       : live.depositos;
 
     const nextEntradas = live.entradasUva.filter((e) => e.id !== id);
+    const nextElabs = live.elaboraciones.filter((el) => el.id !== `ELAB-VEND-${id}`);
     const nextAppccLimpieza = live.appccLimpieza.filter(
       (l) => !(l.referenciaOperacionId === id && !l.editadoManualmente)
     );
@@ -1992,6 +2429,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ...live,
       depositos: nextDepositos,
       entradasUva: nextEntradas,
+      elaboraciones: nextElabs,
       appccLimpieza: nextAppccLimpieza,
       appccResiduos: nextAppccResiduos,
       aeatMateriasPrimas: nextAeatMp,
@@ -2002,6 +2440,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (nextDepositos !== live.depositos) setDepositos(nextDepositos);
     setEntradasUva(nextEntradas);
+    setElaboraciones(nextElabs);
     setAppccLimpieza(nextAppccLimpieza);
     setAppccResiduos(nextAppccResiduos);
     setAeatMateriasPrimas(nextAeatMp);
@@ -2037,7 +2476,12 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         let newEstado = d.estado;
         if (elabData.operacionRealizada.includes('Crianza')) newEstado = 'Crianza sobre lías';
-        else if (elabData.operacionRealizada.includes('trasiego') || elabData.operacionRealizada.includes('Trasiego'))
+        else if (
+          elabData.operacionRealizada === 'Fin FA' ||
+          elabData.operacionRealizada === 'Descube/Prensado' ||
+          elabData.operacionRealizada.includes('trasiego') ||
+          elabData.operacionRealizada.includes('Trasiego')
+        )
           newEstado = 'Estabilización / Reposo';
         else if (elabData.operacionRealizada.includes('embotellar') || elabData.operacionRealizada.includes('abrillantado'))
           newEstado = 'Listo para embotellar';
@@ -2058,7 +2502,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           litrosActuales: newLitros,
           anoCosecha: elabData.anada || d.anoCosecha,
           estado: 'Estabilización / Reposo' as const,
-          ultimaOperacion: `Recepción trasiego desde ${elabData.depositoOrigenId}`,
+          ultimaOperacion: `Recepción ${elabData.operacionRealizada} desde ${elabData.depositoOrigenId}`,
           fechaUltimaOperacion: elabData.fecha,
         };
       }
@@ -2066,7 +2510,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return d;
     });
 
-    // APPCC Automático
+    // APPCC Automático (L+D + salida de subproducto bagazo si Descube/Prensado de tintos)
     const responsableAppcc = live.bodegaConfig.responsableTecnico || 'Héctor Pérez Formoso';
     const autoLd = buildLimpiezaForElaboracion(newElab, responsableAppcc);
     const nuevosLd = autoLd.filter(
@@ -2078,6 +2522,16 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         )
     );
     const nextAppccLimpieza = [...nuevosLd, ...live.appccLimpieza];
+
+    const autoRes = buildResiduoForElaboracion(
+      newElab,
+      live.entradasUva,
+      nextElabs,
+      responsableAppcc
+    );
+    const nextAppccResiduos = autoRes
+      ? [autoRes, ...live.appccResiduos]
+      : live.appccResiduos;
 
     // AEAT Automático using fresh nextDepositos
     let nextAeatPe = live.aeatProductoElaborado;
@@ -2150,6 +2604,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       elaboraciones: nextElabs,
       depositos: nextDepositos,
       appccLimpieza: nextAppccLimpieza,
+      appccResiduos: nextAppccResiduos,
       aeatProductoElaborado: nextAeatPe,
       mrL1Entradas: nextMrL1Entradas,
       mrL1Salidas: nextMrL1Salidas,
@@ -2161,6 +2616,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setElaboraciones(nextElabs);
     setDepositos(nextDepositos);
     setAppccLimpieza(nextAppccLimpieza);
+    if (autoRes) setAppccResiduos(nextAppccResiduos);
     setAeatProductoElaborado(nextAeatPe);
     setMrL1Entradas(nextMrL1Entradas);
     setMrL1Salidas(nextMrL1Salidas);
@@ -2168,6 +2624,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setMrL4Practicas(nextMrL4Practicas);
     setMrL5Procesos(nextMrL5Procesos);
 
+    if (autoRes) markRecordsDirty('appcc_residuos', [autoRes.id]);
+    markRecordsDirty('appcc_limpieza', nuevosLd.map((l) => l.id));
     markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
     markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, nextMrL1Entradas));
     markRecordsDirty('mr_l1_salidas', getChangedRecordIds(live.mrL1Salidas, nextMrL1Salidas));
@@ -2183,6 +2641,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const nextElabs = live.elaboraciones.map((el) => (el.id === id ? { ...el, ...updated } : el));
     const edited = nextElabs.find((el) => el.id === id);
 
+    let nextAppccLimpieza = live.appccLimpieza;
+    let nextAppccResiduos = live.appccResiduos;
     let nextAeatPe = live.aeatProductoElaborado;
     let nextMrL1Entradas = live.mrL1Entradas;
     let nextMrL1Salidas = live.mrL1Salidas;
@@ -2191,6 +2651,32 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     let nextMrL5Procesos = live.mrL5Procesos;
 
     if (edited) {
+      const responsableAppcc = live.bodegaConfig.responsableTecnico || 'Héctor Pérez Formoso';
+      const rebuiltLd = buildLimpiezaForElaboracion(edited, responsableAppcc);
+      const cleanedLd = live.appccLimpieza.filter(
+        (l) => !(l.referenciaOperacionId === id && !l.editadoManualmente)
+      );
+      const nuevosLd = rebuiltLd.filter(
+        (n) =>
+          !cleanedLd.some(
+            (e) =>
+              e.fecha === n.fecha &&
+              e.zonaEquipo.toUpperCase() === n.zonaEquipo.toUpperCase()
+          )
+      );
+      nextAppccLimpieza = [...nuevosLd, ...cleanedLd];
+
+      const cleanedRes = live.appccResiduos.filter(
+        (r) => !(r.referenciaOperacionId === id && !r.editadoManualmente)
+      );
+      const rebuiltRes = buildResiduoForElaboracion(
+        edited,
+        live.entradasUva,
+        nextElabs,
+        responsableAppcc
+      );
+      nextAppccResiduos = rebuiltRes ? [rebuiltRes, ...cleanedRes] : cleanedRes;
+
       const hasRow = live.aeatProductoElaborado.some((r) => r.origenMovimientoId === id);
       if (shouldElaboracionBeInAeat(edited)) {
         if (!hasRow) {
@@ -2260,6 +2746,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentStateRef.current = {
       ...live,
       elaboraciones: nextElabs,
+      appccLimpieza: nextAppccLimpieza,
+      appccResiduos: nextAppccResiduos,
       aeatProductoElaborado: nextAeatPe,
       mrL1Entradas: nextMrL1Entradas,
       mrL1Salidas: nextMrL1Salidas,
@@ -2270,6 +2758,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     setElaboraciones(nextElabs);
     if (edited) {
+      setAppccLimpieza(nextAppccLimpieza);
+      setAppccResiduos(nextAppccResiduos);
       setAeatProductoElaborado(nextAeatPe);
       setMrL1Entradas(nextMrL1Entradas);
       setMrL1Salidas(nextMrL1Salidas);
@@ -2277,6 +2767,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setMrL4Practicas(nextMrL4Practicas);
       setMrL5Procesos(nextMrL5Procesos);
 
+      markRecordsDirty('appcc_limpieza', getChangedRecordIds(live.appccLimpieza, nextAppccLimpieza));
+      markRecordsDirty('appcc_residuos', getChangedRecordIds(live.appccResiduos, nextAppccResiduos));
       markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
       markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, nextMrL1Entradas));
       markRecordsDirty('mr_l1_salidas', getChangedRecordIds(live.mrL1Salidas, nextMrL1Salidas));
@@ -2289,6 +2781,12 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const deleteElaboracion = (id: string): boolean => {
     const live = getLiveState();
     const nextElabs = live.elaboraciones.filter((el) => el.id !== id);
+    const nextAppccLimpieza = live.appccLimpieza.filter(
+      (l) => !(l.referenciaOperacionId === id && !l.editadoManualmente)
+    );
+    const nextAppccResiduos = live.appccResiduos.filter(
+      (r) => !(r.referenciaOperacionId === id && !r.editadoManualmente)
+    );
     const nextAeatPe = recalculateProductoElaboradoBalances(
       live.aeatProductoElaborado.filter(
         (r) => !(r.origenMovimientoId === id && !r.editadoManualmente)
@@ -2313,6 +2811,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentStateRef.current = {
       ...live,
       elaboraciones: nextElabs,
+      appccLimpieza: nextAppccLimpieza,
+      appccResiduos: nextAppccResiduos,
       aeatProductoElaborado: nextAeatPe,
       mrL1Entradas: nextMrL1Entradas,
       mrL1Salidas: nextMrL1Salidas,
@@ -2322,6 +2822,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     setElaboraciones(nextElabs);
+    setAppccLimpieza(nextAppccLimpieza);
+    setAppccResiduos(nextAppccResiduos);
     setAeatProductoElaborado(nextAeatPe);
     setMrL1Entradas(nextMrL1Entradas);
     setMrL1Salidas(nextMrL1Salidas);
@@ -3744,6 +4246,124 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return JSON.stringify(dbBackup, null, 2);
   };
 
+  const importDatabaseJSON = (jsonStr: string): { ok: boolean; error?: string } => {
+    try {
+      const parsed = JSON.parse(jsonStr);
+      if (!parsed || typeof parsed !== 'object') {
+        return { ok: false, error: 'El archivo no tiene un formato JSON válido de copia de seguridad.' };
+      }
+
+      const rawDeps = Array.isArray(parsed.depositos) ? (parsed.depositos as Deposito[]) : initialDepositos;
+      const normalizedDeps = rawDeps.map((d, idx) => {
+        const baseMatch = initialDepositos.find((b) => b.id === d.id);
+        return {
+          ...d,
+          tipoRecipiente: normalizeTipoRecipiente(d.tipoRecipiente),
+          plano: d.plano || baseMatch?.plano || {
+            x: 680 + (idx % 3) * 65,
+            y: 300 + Math.floor(idx / 3) * 80,
+            zona: 'nave',
+            forma: normalizeTipoRecipiente(d.tipoRecipiente).includes('Barrica')
+              ? 'barrica'
+              : normalizeTipoRecipiente(d.tipoRecipiente) === 'Ánfora'
+              ? 'anfora'
+              : 'cilindro',
+          },
+        };
+      });
+
+      const importedState: WineryDatabaseState = {
+        bodegaConfig: parsed.bodegaConfig && typeof parsed.bodegaConfig === 'object'
+          ? { ...initialBodegaConfig, ...parsed.bodegaConfig }
+          : initialBodegaConfig,
+        parcelas: Array.isArray(parsed.parcelas) ? parsed.parcelas : [],
+        depositos: normalizedDeps,
+        entradasUva: Array.isArray(parsed.entradasUva) ? parsed.entradasUva : [],
+        elaboraciones: Array.isArray(parsed.elaboraciones) ? parsed.elaboraciones : [],
+        embotellados: Array.isArray(parsed.embotellados) ? parsed.embotellados : [],
+        salidas: Array.isArray(parsed.salidas) ? parsed.salidas : [],
+        insumosMovimientos: Array.isArray(parsed.insumosMovimientos) ? parsed.insumosMovimientos : [],
+        analiticas: Array.isArray(parsed.analiticas) ? parsed.analiticas : [],
+        appccAgua: Array.isArray(parsed.appccAgua) ? parsed.appccAgua : [],
+        appccLimpieza: Array.isArray(parsed.appccLimpieza) ? parsed.appccLimpieza : [],
+        appccResiduos: Array.isArray(parsed.appccResiduos) ? parsed.appccResiduos : [],
+        appccPlagasMant: Array.isArray(parsed.appccPlagasMant) ? parsed.appccPlagasMant : [],
+        appccProveedores: Array.isArray(parsed.appccProveedores) ? parsed.appccProveedores : [],
+        appccIncidencias: Array.isArray(parsed.appccIncidencias) ? parsed.appccIncidencias : [],
+        aeatSumaAnterior: parsed.aeatSumaAnterior || initialAeatMateriasPrimasSumaAnterior,
+        aeatMateriasPrimas: Array.isArray(parsed.aeatMateriasPrimas) ? parsed.aeatMateriasPrimas : [],
+        aeatProductoElaborado: Array.isArray(parsed.aeatProductoElaborado) ? parsed.aeatProductoElaborado : [],
+        mrL1SumaEntradas: parsed.mrL1SumaEntradas || initialMedioRuralL1SumaAnteriorEntradas,
+        mrL1SumaSalidas: parsed.mrL1SumaSalidas || initialMedioRuralL1SumaAnteriorSalidas,
+        mrL1Entradas: Array.isArray(parsed.mrL1Entradas) ? parsed.mrL1Entradas : [],
+        mrL1Salidas: Array.isArray(parsed.mrL1Salidas) ? parsed.mrL1Salidas : [],
+        mrL2SumaAnterior: parsed.mrL2SumaAnterior || initialMedioRuralL2SumaAnterior,
+        mrL2Entradas: Array.isArray(parsed.mrL2Entradas) ? parsed.mrL2Entradas : [],
+        mrL2Salidas: Array.isArray(parsed.mrL2Salidas) ? parsed.mrL2Salidas : [],
+        mrL3SumaAnterior: parsed.mrL3SumaAnterior || initialMedioRuralL3SumaAnterior,
+        mrL3Movimientos: Array.isArray(parsed.mrL3Movimientos) ? parsed.mrL3Movimientos : [],
+        mrL4Practicas: Array.isArray(parsed.mrL4Practicas) ? parsed.mrL4Practicas : [],
+        mrL5Procesos: Array.isArray(parsed.mrL5Procesos) ? parsed.mrL5Procesos : [],
+        foggaDeclaraciones: Array.isArray(parsed.foggaDeclaraciones)
+          ? parsed.foggaDeclaraciones
+          : initialFoggaDeclaraciones,
+        infoviDeclaraciones: Array.isArray(parsed.infoviDeclaraciones)
+          ? parsed.infoviDeclaraciones
+          : initialInfoviDeclaraciones,
+      };
+
+      // Clear knownSyncedIds so none of the restored records are treated as remotely deleted
+      knownSyncedIdsRef.current = {};
+      pendingDeletesRef.current = {};
+      persistKnownSyncedIds();
+
+      prevSnapshotRef.current = buildSerializedSnapshot(importedState);
+      currentStateRef.current = importedState;
+
+      setBodegaConfig(importedState.bodegaConfig);
+      setParcelas(importedState.parcelas);
+      setDepositos(importedState.depositos);
+      setEntradasUva(importedState.entradasUva);
+      setElaboraciones(importedState.elaboraciones);
+      setEmbotellados(importedState.embotellados);
+      setSalidas(importedState.salidas);
+      setInsumosMovimientos(importedState.insumosMovimientos);
+      setAnaliticas(importedState.analiticas);
+      setAppccAgua(importedState.appccAgua);
+      setAppccLimpieza(importedState.appccLimpieza);
+      setAppccResiduos(importedState.appccResiduos);
+      setAppccPlagasMant(importedState.appccPlagasMant);
+      setAppccProveedores(importedState.appccProveedores);
+      setAppccIncidencias(importedState.appccIncidencias);
+      setAeatSumaAnterior(importedState.aeatSumaAnterior);
+      setAeatMateriasPrimas(importedState.aeatMateriasPrimas);
+      setAeatProductoElaborado(importedState.aeatProductoElaborado);
+      setMrL1SumaEntradas(importedState.mrL1SumaEntradas);
+      setMrL1SumaSalidas(importedState.mrL1SumaSalidas);
+      setMrL1Entradas(importedState.mrL1Entradas);
+      setMrL1Salidas(importedState.mrL1Salidas);
+      setMrL2SumaAnterior(importedState.mrL2SumaAnterior);
+      setMrL2Entradas(importedState.mrL2Entradas);
+      setMrL2Salidas(importedState.mrL2Salidas);
+      setMrL3SumaAnterior(importedState.mrL3SumaAnterior);
+      setMrL3Movimientos(importedState.mrL3Movimientos);
+      setMrL4Practicas(importedState.mrL4Practicas);
+      setMrL5Procesos(importedState.mrL5Procesos);
+      setFoggaDeclaraciones(importedState.foggaDeclaraciones);
+      setInfoviDeclaraciones(importedState.infoviDeclaraciones);
+
+      queueExistingOperationalRecordsForSync(importedState);
+      void saveIdbSafetySnapshot(importedState);
+      if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine)) {
+        void syncWithCloud(true);
+      }
+
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'No se pudo leer el archivo JSON de copia de seguridad.' };
+    }
+  };
+
   return (
     <WineryContext.Provider
       value={{
@@ -3875,6 +4495,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         syncWithCloud,
         resetFloorPlanPositions,
         exportDatabaseJSON,
+        importDatabaseJSON,
       }}
     >
       {children}
