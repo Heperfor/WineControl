@@ -26,8 +26,11 @@ export type EstadoDeposito =
   | 'Listo para embotellar';
 
 export type OperacionElaboracion =
+  | 'Entrada mosto (Prensa)'
+  | 'Encubado pasta (Despalillado)'
   | 'Desfangado estático en frío'
-  | 'Remontado / Bazuqueo'
+  | 'Fin FA'
+  | 'Descube/Prensado'
   | 'Fermentación maloláctica'
   | 'Trasiego y desborre'
   | 'Battonage sobre lías finas'
