@@ -45,8 +45,10 @@ import {
   AppccResiduoRegistro,
   BodegaConfig,
   Deposito,
+  ElaboracionDestinoItem,
   ElaboracionRegistro,
   EmbotelladoRegistro,
+  EntradaDestinoAllocation,
   EntradaUva,
   InsumoStockSummary,
   MedioRuralEmbotelladoEntradaRegistro,
@@ -191,11 +193,32 @@ interface WineryContextType {
 
   entradasUva: EntradaUva[];
   addEntradaUva: (entrada: Omit<EntradaUva, 'id' | 'fechaRegistro'>) => EntradaUva;
+  addEntradasUvaBatch: (
+    base: Omit<
+      EntradaUva,
+      | 'id'
+      | 'fechaRegistro'
+      | 'depositoDestinoId'
+      | 'litrosMosto'
+      | 'kgTotales'
+      | 'desgloseVariedades'
+      | 'tipoRecipiente'
+      | 'identificacionVino'
+      | 'rendimientoRealPorcentaje'
+    >,
+    baseKgTotales: number,
+    baseDesgloseVariedades: EntradaUva['desgloseVariedades'],
+    allocations: EntradaDestinoAllocation[]
+  ) => EntradaUva[];
   updateEntradaUva: (id: string, entrada: Partial<EntradaUva>) => void;
   deleteEntradaUva: (id: string) => boolean;
 
   elaboraciones: ElaboracionRegistro[];
   addElaboracion: (elab: Omit<ElaboracionRegistro, 'id' | 'fechaRegistro'>) => ElaboracionRegistro;
+  addElaboracionMulti: (
+    base: Omit<ElaboracionRegistro, 'id' | 'fechaRegistro' | 'depositoDestinoId' | 'cantidadLitros' | 'identificacionVino'>,
+    destinos: ElaboracionDestinoItem[]
+  ) => ElaboracionRegistro[];
   updateElaboracion: (id: string, elab: Partial<ElaboracionRegistro>) => void;
   deleteElaboracion: (id: string) => boolean;
 
@@ -1918,7 +1941,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // CRUD: Depositos
   const addDeposito = (depData: Omit<Deposito, 'id'>): Deposito => {
-    const newId = depData.codigo.trim() || `DEP-${String(depositos.length + 1).padStart(2, '0')}`;
+    const live = getLiveState();
+    const newId = depData.codigo.trim() || `DEP-${String(live.depositos.length + 1).padStart(2, '0')}`;
     const defaultForma =
       depData.tipoRecipiente.includes('Barrica')
         ? 'barrica'
@@ -1927,27 +1951,52 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         : 'cilindro';
     const newDep: Deposito = {
       ...depData,
+      capacidadLitros: Number(depData.capacidadLitros) || 0,
+      litrosActuales: Number(depData.litrosActuales) || 0,
       id: newId,
       codigo: newId,
       plano: depData.plano || {
         x: 685,
-        y: 360 + ((depositos.length % 4) * 70),
+        y: 360 + ((live.depositos.length % 4) * 70),
         zona: 'nave',
         forma: defaultForma,
       },
     };
-    setDepositos((prev) => [...prev, newDep]);
+    const nextDepositos = [...live.depositos, newDep];
+    currentStateRef.current = { ...live, depositos: nextDepositos };
+    setDepositos(nextDepositos);
     return newDep;
   };
 
   const updateDeposito = (id: string, updated: Partial<Deposito>) => {
-    setDepositos((prev) => prev.map((d) => (d.id === id ? { ...d, ...updated } : d)));
+    const live = getLiveState();
+    const nextDepositos = live.depositos.map((d) =>
+      d.id === id
+        ? {
+            ...d,
+            ...updated,
+            capacidadLitros:
+              updated.capacidadLitros !== undefined
+                ? Number(updated.capacidadLitros) || 0
+                : d.capacidadLitros,
+            litrosActuales:
+              updated.litrosActuales !== undefined
+                ? Number(updated.litrosActuales) || 0
+                : d.litrosActuales,
+          }
+        : d
+    );
+    currentStateRef.current = { ...live, depositos: nextDepositos };
+    setDepositos(nextDepositos);
   };
 
   const deleteDeposito = (id: string): boolean => {
     const check = checkReferentialIntegrity('deposito', id);
     if (!check.canDelete) return false;
-    setDepositos((prev) => prev.filter((d) => d.id !== id));
+    const live = getLiveState();
+    const nextDepositos = live.depositos.filter((d) => d.id !== id);
+    currentStateRef.current = { ...live, depositos: nextDepositos };
+    setDepositos(nextDepositos);
     return true;
   };
 
@@ -1990,6 +2039,343 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }));
   };
 
+  const scaleTankVarietiesForNewLiters = (
+    varieties: Deposito['variedades'] | undefined,
+    targetLiters: number
+  ): Deposito['variedades'] => {
+    if (targetLiters <= 0 || !varieties || varieties.length === 0) return [];
+    const currentTotal = varieties.reduce((sum, v) => sum + (Number(v.litros) || 0), 0);
+    if (currentTotal <= 0) {
+      const pctTotal = varieties.reduce((sum, v) => sum + (Number(v.porcentaje) || 0), 0) || 100;
+      return varieties
+        .map((v) => {
+          const litros = Math.round((targetLiters * (Number(v.porcentaje) || 0)) / pctTotal);
+          return {
+            variedad: v.variedad,
+            litros,
+            porcentaje: Math.round(((Number(v.porcentaje) || 0) / pctTotal) * 100),
+          };
+        })
+        .filter((v) => v.litros > 0);
+    }
+    const factor = targetLiters / currentTotal;
+    const scaled = varieties
+      .map((v) => ({
+        variedad: v.variedad,
+        litros: Math.max(0, Math.round((Number(v.litros) || 0) * factor)),
+        porcentaje: 0,
+      }))
+      .filter((v) => v.litros > 0);
+    const newTotal = scaled.reduce((sum, v) => sum + v.litros, 0) || 1;
+    return scaled.map((v) => ({
+      ...v,
+      porcentaje: Math.round((v.litros / newTotal) * 100),
+    }));
+  };
+
+  const mergeTransferredVarieties = (
+    destVarieties: Deposito['variedades'] | undefined,
+    sourceVarieties: Deposito['variedades'] | undefined,
+    fallbackPcts: Array<{ variedad: string; porcentaje: number }>,
+    movedLiters: number
+  ): Deposito['variedades'] => {
+    const merged = (destVarieties || []).map((v) => ({ ...v }));
+    if (movedLiters <= 0) return merged;
+
+    const srcPool =
+      sourceVarieties && sourceVarieties.length > 0
+        ? sourceVarieties.map((v) => ({
+            variedad: v.variedad,
+            weight: Number(v.litros) || Number(v.porcentaje) || 0,
+          }))
+        : (fallbackPcts || []).map((v) => ({
+            variedad: v.variedad,
+            weight: Number(v.porcentaje) || 0,
+          }));
+
+    const totalWeight = srcPool.reduce((sum, item) => sum + item.weight, 0);
+    if (totalWeight <= 0) return merged;
+
+    srcPool.forEach((item) => {
+      const addLiters = Math.round((item.weight / totalWeight) * movedLiters);
+      if (addLiters <= 0) return;
+      const idx = merged.findIndex(
+        (m) => m.variedad.toLowerCase() === item.variedad.toLowerCase()
+      );
+      if (idx >= 0) {
+        merged[idx] = {
+          ...merged[idx],
+          litros: (Number(merged[idx].litros) || 0) + addLiters,
+        };
+      } else {
+        merged.push({
+          variedad: item.variedad,
+          litros: addLiters,
+          porcentaje: 0,
+        });
+      }
+    });
+
+    const filtered = merged.filter((m) => m.litros > 0);
+    const total = filtered.reduce((sum, m) => sum + m.litros, 0) || 1;
+    return filtered.map((m) => ({
+      ...m,
+      porcentaje: Math.round((m.litros / total) * 100),
+    }));
+  };
+
+  const recomputeTankLatestOp = (
+    depositoId: string,
+    entradas: EntradaUva[],
+    elabs: ElaboracionRegistro[],
+    embs: EmbotelladoRegistro[],
+    currentLitros: number
+  ): { ultimaOperacion?: string; fechaUltimaOperacion?: string } => {
+    if (currentLitros <= 0) {
+      return { ultimaOperacion: undefined, fechaUltimaOperacion: undefined };
+    }
+    const candidates: Array<{ fecha: string; fechaRegistro: string; label: string }> = [];
+    entradas.forEach((e) => {
+      if (e.depositoDestinoId === depositoId) {
+        candidates.push({
+          fecha: e.fecha || '',
+          fechaRegistro: e.fechaRegistro || '',
+          label: `Entrada uva vendimia (${e.kgTotales} kg)`,
+        });
+      }
+    });
+    elabs.forEach((el) => {
+      if (el.depositoOrigenId === depositoId) {
+        candidates.push({
+          fecha: el.fecha || '',
+          fechaRegistro: el.fechaRegistro || '',
+          label: el.operacionRealizada,
+        });
+      } else if (el.destinoTipo === 'deposito' && el.depositoDestinoId === depositoId) {
+        candidates.push({
+          fecha: el.fecha || '',
+          fechaRegistro: el.fechaRegistro || '',
+          label: `Recepción ${el.operacionRealizada} desde ${el.depositoOrigenId}`,
+        });
+      }
+    });
+    embs.forEach((emb) => {
+      if (emb.depositoProcedenciaId === depositoId) {
+        candidates.push({
+          fecha: emb.fecha || '',
+          fechaRegistro: emb.fechaRegistro || '',
+          label: `Embotellado Lote ${emb.lote} (${emb.cantidadBotellas075} bot)`,
+        });
+      }
+    });
+    if (candidates.length === 0) {
+      return { ultimaOperacion: undefined, fechaUltimaOperacion: undefined };
+    }
+    candidates.sort(
+      (a, b) =>
+        b.fecha.localeCompare(a.fecha) || b.fechaRegistro.localeCompare(a.fechaRegistro)
+    );
+    return {
+      ultimaOperacion: candidates[0].label,
+      fechaUltimaOperacion: candidates[0].fecha || undefined,
+    };
+  };
+
+  const applyElaboracionToTanks = (
+    currentDepositos: Deposito[],
+    elab: ElaboracionRegistro,
+    sign: 1 | -1,
+    remainingCtx?: {
+      entradas: EntradaUva[];
+      elaboraciones: ElaboracionRegistro[];
+      embotellados: EmbotelladoRegistro[];
+    }
+  ): Deposito[] => {
+    const origTankBefore = currentDepositos.find((d) => d.id === elab.depositoOrigenId);
+    const destTankBefore = elab.depositoDestinoId
+      ? currentDepositos.find((d) => d.id === elab.depositoDestinoId)
+      : undefined;
+    const isTransferOut =
+      elab.destinoTipo === 'deposito' &&
+      Boolean(elab.depositoDestinoId) &&
+      elab.depositoDestinoId !== elab.depositoOrigenId;
+    const isLossOut = elab.destinoTipo === 'merma_limpieza';
+
+    return currentDepositos.map((d) => {
+      const currLitros = Number(d.litrosActuales) || 0;
+      const capLitros = Number(d.capacidadLitros) || 0;
+
+      if (d.id === elab.depositoOrigenId) {
+        if (sign === 1) {
+          const newLitros =
+            isTransferOut || isLossOut
+              ? Math.max(0, currLitros - elab.cantidadLitros)
+              : currLitros;
+
+          const newVarieties =
+            newLitros <= 0
+              ? []
+              : isTransferOut || isLossOut
+              ? scaleTankVarietiesForNewLiters(d.variedades, newLitros)
+              : d.variedades.length > 0
+              ? d.variedades
+              : elab.porcentajesVariedades.map((v) => ({
+                  variedad: v.variedad,
+                  litros: Math.round((newLitros * v.porcentaje) / 100),
+                  porcentaje: v.porcentaje,
+                }));
+
+          let newEstado: Deposito['estado'] = d.estado;
+          if (elab.operacionRealizada.includes('Crianza')) {
+            newEstado = 'Crianza sobre lías';
+          } else if (
+            elab.operacionRealizada === 'Fin FA' ||
+            elab.operacionRealizada === 'Descube/Prensado' ||
+            elab.operacionRealizada.toLowerCase().includes('trasiego')
+          ) {
+            newEstado = 'Estabilización / Reposo';
+          } else if (
+            elab.operacionRealizada.includes('embotellar') ||
+            elab.operacionRealizada.includes('abrillantado')
+          ) {
+            newEstado = 'Listo para embotellar';
+          } else if (d.estado === 'Vacío' && newLitros > 0) {
+            newEstado = 'Estabilización / Reposo';
+          }
+
+          const newVinoNombre =
+            newLitros <= 0
+              ? ''
+              : elab.destinoTipo === 'mismo_deposito' && elab.identificacionVino?.trim()
+              ? elab.identificacionVino.trim()
+              : d.vinoNombre || '';
+
+          return {
+            ...d,
+            litrosActuales: newLitros,
+            variedades: newVarieties,
+            estado: newLitros <= 0 ? ('Vacío' as const) : newEstado,
+            vinoNombre: newVinoNombre,
+            ultimaOperacion: elab.operacionRealizada,
+            fechaUltimaOperacion: elab.fecha,
+          };
+        }
+
+        // sign === -1 (reversal)
+        const restoredLitros =
+          isTransferOut || isLossOut
+            ? capLitros > 0
+              ? Math.min(capLitros, currLitros + elab.cantidadLitros)
+              : currLitros + elab.cantidadLitros
+            : currLitros;
+        const restoredVarieties =
+          restoredLitros <= 0
+            ? []
+            : isTransferOut || isLossOut
+            ? scaleTankVarietiesForNewLiters(
+                mergeTransferredVarieties(
+                  d.variedades,
+                  destTankBefore?.variedades,
+                  elab.porcentajesVariedades,
+                  elab.cantidadLitros
+                ),
+                restoredLitros
+              )
+            : d.variedades;
+        const restoredVinoNombre =
+          restoredLitros <= 0
+            ? ''
+            : d.vinoNombre?.trim() ||
+              destTankBefore?.vinoNombre?.trim() ||
+              elab.identificacionVino?.trim() ||
+              '';
+        const restoredEstado: Deposito['estado'] =
+          restoredLitros <= 0
+            ? 'Vacío'
+            : d.estado === 'Vacío'
+            ? 'Estabilización / Reposo'
+            : d.estado;
+        const latest = remainingCtx
+          ? recomputeTankLatestOp(
+              d.id,
+              remainingCtx.entradas,
+              remainingCtx.elaboraciones,
+              remainingCtx.embotellados,
+              restoredLitros
+            )
+          : { ultimaOperacion: d.ultimaOperacion, fechaUltimaOperacion: d.fechaUltimaOperacion };
+
+        return {
+          ...d,
+          litrosActuales: restoredLitros,
+          variedades: restoredVarieties,
+          estado: restoredEstado,
+          vinoNombre: restoredVinoNombre,
+          ultimaOperacion: latest.ultimaOperacion,
+          fechaUltimaOperacion: latest.fechaUltimaOperacion,
+        };
+      }
+
+      if (isTransferOut && d.id === elab.depositoDestinoId) {
+        if (sign === 1) {
+          const addedTotal = currLitros + elab.cantidadLitros;
+          const newLitros = capLitros > 0 ? Math.min(capLitros, addedTotal) : addedTotal;
+          const newVarieties = mergeTransferredVarieties(
+            d.variedades,
+            origTankBefore?.variedades,
+            elab.porcentajesVariedades,
+            elab.cantidadLitros
+          );
+          const destEstado: Deposito['estado'] = d.tipoRecipiente.includes('Barrica')
+            ? 'Crianza en madera'
+            : 'Estabilización / Reposo';
+          const destVinoNombre =
+            elab.identificacionVino?.trim() ||
+            origTankBefore?.vinoNombre?.trim() ||
+            d.vinoNombre ||
+            '';
+
+          return {
+            ...d,
+            litrosActuales: newLitros,
+            anoCosecha: elab.anada || d.anoCosecha,
+            vinoNombre: destVinoNombre,
+            variedades: newVarieties,
+            estado: destEstado,
+            ultimaOperacion: `Recepción ${elab.operacionRealizada} desde ${elab.depositoOrigenId}`,
+            fechaUltimaOperacion: elab.fecha,
+          };
+        }
+
+        // sign === -1 (reversal)
+        const reducedLitros = Math.max(0, currLitros - elab.cantidadLitros);
+        const reducedVarieties =
+          reducedLitros <= 0 ? [] : scaleTankVarietiesForNewLiters(d.variedades, reducedLitros);
+        const latest = remainingCtx
+          ? recomputeTankLatestOp(
+              d.id,
+              remainingCtx.entradas,
+              remainingCtx.elaboraciones,
+              remainingCtx.embotellados,
+              reducedLitros
+            )
+          : { ultimaOperacion: d.ultimaOperacion, fechaUltimaOperacion: d.fechaUltimaOperacion };
+
+        return {
+          ...d,
+          litrosActuales: reducedLitros,
+          variedades: reducedVarieties,
+          vinoNombre: reducedLitros <= 0 ? '' : d.vinoNombre,
+          estado: reducedLitros <= 0 ? ('Vacío' as const) : d.estado,
+          ultimaOperacion: latest.ultimaOperacion,
+          fechaUltimaOperacion: latest.fechaUltimaOperacion,
+        };
+      }
+
+      return d;
+    });
+  };
+
   const buildElaboracionFromEntradaUva = (entrada: EntradaUva): ElaboracionRegistro => {
     const tipoVino =
       entrada.tipoVino ||
@@ -2022,6 +2408,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       anada,
       gradoAlcoholico: entrada.gradoBaboBaume,
       porcentajesVariedades,
+      identificacionVino: entrada.identificacionVino?.trim() || undefined,
       observaciones: isTinto
         ? `Origen: Despalillado (-4% raspón: ${kgRaspon} kg) · ${kgPasta} kg pasta · Vendimia ${entrada.id} (${entrada.parcelaNombre})`
         : `Procedencia: Prensa · ${litrosMosto} L mosto · Vendimia ${entrada.id} (${entrada.parcelaNombre})`,
@@ -2029,156 +2416,271 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   };
 
-  const addEntradaUva = (entradaData: Omit<EntradaUva, 'id' | 'fechaRegistro'>): EntradaUva => {
+  const addEntradasUvaBatch = (
+    base: Omit<
+      EntradaUva,
+      | 'id'
+      | 'fechaRegistro'
+      | 'depositoDestinoId'
+      | 'litrosMosto'
+      | 'kgTotales'
+      | 'desgloseVariedades'
+      | 'tipoRecipiente'
+      | 'identificacionVino'
+      | 'rendimientoRealPorcentaje'
+    >,
+    baseKgTotales: number,
+    baseDesgloseVariedades: EntradaUva['desgloseVariedades'],
+    allocations: EntradaDestinoAllocation[]
+  ): EntradaUva[] => {
+    if (allocations.length === 0) return [];
     const live = getLiveState();
     const year = new Date().getFullYear();
-    const newId = getNextSeqId(live.entradasUva, `ENT-${year}-`, 3);
-    const newEntrada: EntradaUva = {
-      ...entradaData,
-      id: newId,
-      fechaRegistro: new Date().toISOString(),
-    };
+    const totalMostoAlloc = allocations.reduce((sum, a) => sum + (Number(a.litrosMosto) || 0), 0);
 
-    const nextEntradas = [newEntrada, ...live.entradasUva];
-    const tipoVinoEntrada =
-      newEntrada.tipoVino ||
-      inferTipoVinoFromVarieties(newEntrada.desgloseVariedades, newEntrada.parcelaNombre);
+    let runningEntradas = [...live.entradasUva];
+    let runningElabs = [...live.elaboraciones];
+    let runningDepositos = [...live.depositos];
+    let runningAppccLd = [...live.appccLimpieza];
+    let runningAppccRes = [...live.appccResiduos];
+    let runningAeatMp = [...live.aeatMateriasPrimas];
+    let runningAeatPe = [...live.aeatProductoElaborado];
+    let runningMrL1Entradas = [...live.mrL1Entradas];
+    let runningMrL5Procesos = [...live.mrL5Procesos];
 
-    // Automatically update the destination tank's volume, varieties and state immutably
-    const nextDepositos = live.depositos.map((d) => {
-      if (d.id === entradaData.depositoDestinoId) {
-        const addedLiters = getEntradaLiters(entradaData);
-        const newTotalLiters = Math.min(d.capacidadLitros, (d.litrosActuales || 0) + addedLiters);
-        const updatedVars = adjustTankVarieties(
-          d.variedades,
-          entradaData.desgloseVariedades,
-          entradaData.kgTotales,
-          addedLiters,
-          1
-        );
-
-        return {
-          ...d,
-          litrosActuales: newTotalLiters,
-          anoCosecha: entradaData.anada || d.anoCosecha,
-          estado:
-            d.estado === 'Vacío'
-              ? ((tipoVinoEntrada === 'Tinto'
-                  ? 'Maceración / Vendimia'
-                  : 'Fermentación Alcohólica') as Deposito['estado'])
-              : d.estado,
-          variedades: updatedVars,
-          ultimaOperacion: `Entrada uva vendimia (${entradaData.kgTotales} kg)`,
-          fechaUltimaOperacion: entradaData.fecha,
-        };
-      }
-      return d;
-    });
-
-    // Enlace automático a tabla de Elaboración (Prensa mosto L para blancos / Despalillado -4% kg pasta para tintos)
-    const linkedElab = newEntrada.depositoDestinoId
-      ? buildElaboracionFromEntradaUva(newEntrada)
-      : null;
-    const nextElabs = linkedElab ? [linkedElab, ...live.elaboraciones] : live.elaboraciones;
-
-    // Trigger APPCC Automático (L+D + Raspón de despalillado + Bagazo de prensado si blanco/rosado)
+    const createdEntradas: EntradaUva[] = [];
+    const createdElabIds: string[] = [];
+    const createdResIds: string[] = [];
+    const createdLdIds: string[] = [];
     const responsableAppcc = live.bodegaConfig.responsableTecnico || 'Héctor Pérez Formoso';
-    const autoLd = buildLimpiezaForEntradaUva(newEntrada, responsableAppcc);
-    const updatedPrevLd = live.appccLimpieza.map((existing) => {
-      const sameSlot = autoLd.find(
-        (n) =>
-          n.fecha === existing.fecha &&
-          n.zonaEquipo.toUpperCase() === existing.zonaEquipo.toUpperCase()
-      );
-      if (
-        sameSlot &&
-        existing.origenAutomatico === 'Vendimia' &&
-        !existing.editadoManualmente &&
-        !existing.observaciones?.includes(newEntrada.id)
-      ) {
-        return {
-          ...existing,
-          observaciones: existing.observaciones
-            ? `${existing.observaciones} · + ${newEntrada.id}: ${newEntrada.parcelaNombre} (${newEntrada.kgTotales} kg) → Dep. ${newEntrada.depositoDestinoId}`
-            : sameSlot.observaciones,
-        };
+
+    let remainingKg = Math.round(baseKgTotales * 100) / 100;
+    const remainingVars = baseDesgloseVariedades.map((v) => ({ ...v }));
+
+    allocations.forEach((alloc, idx) => {
+      const isLast = idx === allocations.length - 1;
+      const ratio =
+        allocations.length === 1
+          ? 1
+          : totalMostoAlloc > 0
+          ? (Number(alloc.litrosMosto) || 0) / totalMostoAlloc
+          : 1 / allocations.length;
+
+      const allocKg = isLast
+        ? Math.max(0, Math.round(remainingKg * 100) / 100)
+        : Math.max(0, Math.round(baseKgTotales * ratio * 100) / 100);
+      remainingKg = Math.max(0, Math.round((remainingKg - allocKg) * 100) / 100);
+
+      const allocDesglose = baseDesgloseVariedades.map((v, vIdx) => {
+        if (isLast) {
+          return {
+            variedad: v.variedad,
+            kg: Math.max(0, Math.round(remainingVars[vIdx].kg * 100) / 100),
+          };
+        }
+        const partKg = Math.max(0, Math.round(v.kg * ratio * 100) / 100);
+        remainingVars[vIdx].kg = Math.max(0, Math.round((remainingVars[vIdx].kg - partKg) * 100) / 100);
+        return { variedad: v.variedad, kg: partKg };
+      });
+
+      const destDep = runningDepositos.find((d) => d.id === alloc.depositoDestinoId);
+      const tipoRecipiente = alloc.tipoRecipiente || destDep?.tipoRecipiente || 'Inox';
+      const litrosMosto = Number(alloc.litrosMosto) || 0;
+      const rendPct =
+        allocKg > 0 ? Number(((litrosMosto / allocKg) * 100).toFixed(1)) : 0;
+
+      const newId = getNextSeqId(runningEntradas, `ENT-${year}-`, 3);
+      const newEntrada: EntradaUva = {
+        ...base,
+        id: newId,
+        depositoDestinoId: alloc.depositoDestinoId,
+        kgTotales: allocKg,
+        desgloseVariedades: allocDesglose,
+        litrosMosto,
+        rendimientoRealPorcentaje: rendPct,
+        tipoRecipiente,
+        identificacionVino: alloc.identificacionVino?.trim() || undefined,
+        fechaRegistro: new Date().toISOString(),
+      };
+
+      createdEntradas.push(newEntrada);
+      runningEntradas = [newEntrada, ...runningEntradas];
+
+      const tipoVinoEntrada =
+        newEntrada.tipoVino ||
+        inferTipoVinoFromVarieties(newEntrada.desgloseVariedades, newEntrada.parcelaNombre);
+
+      runningDepositos = runningDepositos.map((d) => {
+        if (d.id === newEntrada.depositoDestinoId) {
+          const addedLiters = getEntradaLiters(newEntrada);
+          const cap = Number(d.capacidadLitros) || 0;
+          const curr = Number(d.litrosActuales) || 0;
+          const newTotalLiters = cap > 0 ? Math.min(cap, curr + addedLiters) : curr + addedLiters;
+          const updatedVars = adjustTankVarieties(
+            d.variedades,
+            newEntrada.desgloseVariedades,
+            newEntrada.kgTotales,
+            addedLiters,
+            1
+          );
+          return {
+            ...d,
+            litrosActuales: newTotalLiters,
+            anoCosecha: newEntrada.anada || d.anoCosecha,
+            vinoNombre: newEntrada.identificacionVino?.trim() || d.vinoNombre || '',
+            estado:
+              d.estado === 'Vacío'
+                ? ((tipoVinoEntrada === 'Tinto'
+                    ? 'Maceración / Vendimia'
+                    : 'Fermentación Alcohólica') as Deposito['estado'])
+                : d.estado,
+            variedades: updatedVars,
+            ultimaOperacion: `Entrada uva vendimia (${newEntrada.kgTotales} kg)`,
+            fechaUltimaOperacion: newEntrada.fecha,
+          };
+        }
+        return d;
+      });
+
+      if (newEntrada.depositoDestinoId) {
+        const linkedElab = buildElaboracionFromEntradaUva(newEntrada);
+        runningElabs = [linkedElab, ...runningElabs];
+        createdElabIds.push(linkedElab.id);
       }
-      return existing;
-    });
-    const nuevosLd = autoLd.filter(
-      (n) =>
-        !updatedPrevLd.some(
-          (e) =>
-            e.fecha === n.fecha &&
-            e.zonaEquipo.toUpperCase() === n.zonaEquipo.toUpperCase()
-        )
-    );
-    const nextAppccLimpieza = [...nuevosLd, ...updatedPrevLd];
-    const autoResList = buildResiduosForEntradaUva(newEntrada, responsableAppcc);
-    const nextAppccResiduos = [...autoResList, ...live.appccResiduos];
 
-    // Trigger AEAT Automático using fresh nextDepositos
-    let nextAeatMp = live.aeatMateriasPrimas;
-    if (!live.aeatMateriasPrimas.some((r) => r.origenEntradaId === newEntrada.id)) {
-      const nextOrder = live.aeatMateriasPrimas.reduce((max, r) => Math.max(max, r.numeroOrden), 0) + 1;
-      const newRow = buildAeatMateriaPrimaFromEntrada(newEntrada, nextOrder, live.bodegaConfig);
-      nextAeatMp = [...live.aeatMateriasPrimas, newRow].sort((a, b) => a.numeroOrden - b.numeroOrden);
-    }
-
-    let nextAeatPe = live.aeatProductoElaborado;
-    if (!live.aeatProductoElaborado.some((r) => r.origenMovimientoId === newEntrada.id)) {
-      const newRow = buildAeatProductoFromEntrada(newEntrada, nextDepositos, live.bodegaConfig);
-      nextAeatPe = recalculateProductoElaboradoBalances([...live.aeatProductoElaborado, newRow]);
-    }
-
-    // Trigger Medio Rural Automático: Libro 1 (Entradas) + Libro 5 (Procesos Elaboración)
-    let nextMrL1Entradas = live.mrL1Entradas;
-    if (!live.mrL1Entradas.some((r) => r.origenMovimientoId === newEntrada.id)) {
-      nextMrL1Entradas = [...live.mrL1Entradas, buildMedioRuralL1EntradaFromVendimia(newEntrada)].sort(
-        (a, b) => a.data.localeCompare(b.data)
+      const autoLd = buildLimpiezaForEntradaUva(newEntrada, responsableAppcc);
+      runningAppccLd = runningAppccLd.map((existing) => {
+        const sameSlot = autoLd.find(
+          (n) =>
+            n.fecha === existing.fecha &&
+            n.zonaEquipo.toUpperCase() === existing.zonaEquipo.toUpperCase()
+        );
+        if (
+          sameSlot &&
+          existing.origenAutomatico === 'Vendimia' &&
+          !existing.editadoManualmente &&
+          !existing.observaciones?.includes(newEntrada.id)
+        ) {
+          return {
+            ...existing,
+            observaciones: existing.observaciones
+              ? `${existing.observaciones} · + ${newEntrada.id}: ${newEntrada.parcelaNombre} (${newEntrada.kgTotales} kg) → Dep. ${newEntrada.depositoDestinoId}`
+              : sameSlot.observaciones,
+          };
+        }
+        return existing;
+      });
+      const nuevosLd = autoLd.filter(
+        (n) =>
+          !runningAppccLd.some(
+            (e) =>
+              e.fecha === n.fecha &&
+              e.zonaEquipo.toUpperCase() === n.zonaEquipo.toUpperCase()
+          )
       );
-    }
+      nuevosLd.forEach((l) => createdLdIds.push(l.id));
+      runningAppccLd = [...nuevosLd, ...runningAppccLd];
 
-    let nextMrL5Procesos = live.mrL5Procesos;
-    if (!live.mrL5Procesos.some((r) => r.origenMovimientoId === newEntrada.id)) {
-      nextMrL5Procesos = reindexLibro5Procesos([
-        ...live.mrL5Procesos,
-        buildMedioRuralL5FromEntrada(newEntrada),
-      ]);
-    }
+      const autoResList = buildResiduosForEntradaUva(newEntrada, responsableAppcc);
+      autoResList.forEach((r) => createdResIds.push(r.id));
+      runningAppccRes = [...autoResList, ...runningAppccRes];
+
+      if (!runningAeatMp.some((r) => r.origenEntradaId === newEntrada.id)) {
+        const nextOrder =
+          runningAeatMp.reduce((max, r) => Math.max(max, r.numeroOrden), 0) + 1;
+        const newRow = buildAeatMateriaPrimaFromEntrada(
+          newEntrada,
+          nextOrder,
+          live.bodegaConfig
+        );
+        runningAeatMp = [...runningAeatMp, newRow].sort(
+          (a, b) => a.numeroOrden - b.numeroOrden
+        );
+      }
+
+      if (!runningAeatPe.some((r) => r.origenMovimientoId === newEntrada.id)) {
+        const newRow = buildAeatProductoFromEntrada(
+          newEntrada,
+          runningDepositos,
+          live.bodegaConfig
+        );
+        runningAeatPe = recalculateProductoElaboradoBalances([...runningAeatPe, newRow]);
+      }
+
+      if (!runningMrL1Entradas.some((r) => r.origenMovimientoId === newEntrada.id)) {
+        runningMrL1Entradas = [
+          ...runningMrL1Entradas,
+          buildMedioRuralL1EntradaFromVendimia(newEntrada),
+        ].sort((a, b) => a.data.localeCompare(b.data));
+      }
+
+      if (!runningMrL5Procesos.some((r) => r.origenMovimientoId === newEntrada.id)) {
+        runningMrL5Procesos = reindexLibro5Procesos([
+          ...runningMrL5Procesos,
+          buildMedioRuralL5FromEntrada(newEntrada),
+        ]);
+      }
+    });
 
     currentStateRef.current = {
       ...live,
-      entradasUva: nextEntradas,
-      elaboraciones: nextElabs,
-      depositos: nextDepositos,
-      appccLimpieza: nextAppccLimpieza,
-      appccResiduos: nextAppccResiduos,
-      aeatMateriasPrimas: nextAeatMp,
-      aeatProductoElaborado: nextAeatPe,
-      mrL1Entradas: nextMrL1Entradas,
-      mrL5Procesos: nextMrL5Procesos,
+      entradasUva: runningEntradas,
+      elaboraciones: runningElabs,
+      depositos: runningDepositos,
+      appccLimpieza: runningAppccLd,
+      appccResiduos: runningAppccRes,
+      aeatMateriasPrimas: runningAeatMp,
+      aeatProductoElaborado: runningAeatPe,
+      mrL1Entradas: runningMrL1Entradas,
+      mrL5Procesos: runningMrL5Procesos,
     };
 
-    setEntradasUva(nextEntradas);
-    if (linkedElab) setElaboraciones(nextElabs);
-    setDepositos(nextDepositos);
-    setAppccLimpieza(nextAppccLimpieza);
-    setAppccResiduos(nextAppccResiduos);
-    setAeatMateriasPrimas(nextAeatMp);
-    setAeatProductoElaborado(nextAeatPe);
-    setMrL1Entradas(nextMrL1Entradas);
-    setMrL5Procesos(nextMrL5Procesos);
+    setEntradasUva(runningEntradas);
+    if (createdElabIds.length > 0) setElaboraciones(runningElabs);
+    setDepositos(runningDepositos);
+    setAppccLimpieza(runningAppccLd);
+    setAppccResiduos(runningAppccRes);
+    setAeatMateriasPrimas(runningAeatMp);
+    setAeatProductoElaborado(runningAeatPe);
+    setMrL1Entradas(runningMrL1Entradas);
+    setMrL5Procesos(runningMrL5Procesos);
 
-    if (linkedElab) markRecordsDirty('elaboraciones', [linkedElab.id]);
-    markRecordsDirty('appcc_residuos', autoResList.map((r) => r.id));
-    markRecordsDirty('appcc_limpieza', nuevosLd.map((l) => l.id));
-    markRecordsDirty('aeat_materias_primas', getChangedRecordIds(live.aeatMateriasPrimas, nextAeatMp));
-    markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
-    markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, nextMrL1Entradas));
-    markRecordsDirty('mr_l5_procesos', getChangedRecordIds(live.mrL5Procesos, nextMrL5Procesos));
+    if (createdElabIds.length > 0) markRecordsDirty('elaboraciones', createdElabIds);
+    markRecordsDirty('appcc_residuos', createdResIds);
+    markRecordsDirty('appcc_limpieza', createdLdIds);
+    markRecordsDirty('aeat_materias_primas', getChangedRecordIds(live.aeatMateriasPrimas, runningAeatMp));
+    markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, runningAeatPe));
+    markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, runningMrL1Entradas));
+    markRecordsDirty('mr_l5_procesos', getChangedRecordIds(live.mrL5Procesos, runningMrL5Procesos));
 
-    return newEntrada;
+    return createdEntradas;
+  };
+
+  const addEntradaUva = (entradaData: Omit<EntradaUva, 'id' | 'fechaRegistro'>): EntradaUva => {
+    const {
+      depositoDestinoId,
+      litrosMosto,
+      kgTotales,
+      desgloseVariedades,
+      tipoRecipiente,
+      identificacionVino,
+      rendimientoRealPorcentaje: _rend,
+      ...base
+    } = entradaData;
+    const created = addEntradasUvaBatch(
+      base,
+      kgTotales,
+      desgloseVariedades,
+      [
+        {
+          depositoDestinoId,
+          litrosMosto,
+          tipoRecipiente,
+          identificacionVino,
+        },
+      ]
+    );
+    return created[0];
   };
 
   const updateEntradaUva = (id: string, updated: Partial<EntradaUva>) => {
@@ -2199,15 +2701,16 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       JSON.stringify(existing.desgloseVariedades) !== JSON.stringify(mergedEntrada.desgloseVariedades);
 
     let nextDepositos = live.depositos;
-    if (tankChanged || litersOrVarietiesChanged) {
+    if (tankChanged || litersOrVarietiesChanged || updated.identificacionVino !== undefined) {
       nextDepositos = live.depositos.map((d) => {
         if (tankChanged) {
           if (d.id === existing.depositoDestinoId) {
-            const reducedLiters = Math.max(0, (d.litrosActuales || 0) - oldLiters);
+            const reducedLiters = Math.max(0, (Number(d.litrosActuales) || 0) - oldLiters);
             return {
               ...d,
               litrosActuales: reducedLiters,
               estado: reducedLiters === 0 ? ('Vacío' as const) : d.estado,
+              vinoNombre: reducedLiters === 0 ? '' : d.vinoNombre,
               variedades: adjustTankVarieties(
                 d.variedades,
                 existing.desgloseVariedades,
@@ -2218,11 +2721,14 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             };
           }
           if (d.id === mergedEntrada.depositoDestinoId) {
-            const addedTotal = Math.min(d.capacidadLitros, (d.litrosActuales || 0) + newLiters);
+            const cap = Number(d.capacidadLitros) || 0;
+            const addedRaw = (Number(d.litrosActuales) || 0) + newLiters;
+            const addedTotal = cap > 0 ? Math.min(cap, addedRaw) : addedRaw;
             return {
               ...d,
               litrosActuales: addedTotal,
               anoCosecha: mergedEntrada.anada || d.anoCosecha,
+              vinoNombre: mergedEntrada.identificacionVino?.trim() || d.vinoNombre || '',
               estado: d.estado === 'Vacío' ? ('Fermentación Alcohólica' as const) : d.estado,
               variedades: adjustTankVarieties(
                 d.variedades,
@@ -2240,7 +2746,9 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         if (d.id === mergedEntrada.depositoDestinoId) {
           const delta = newLiters - oldLiters;
-          const nextLiters = Math.min(d.capacidadLitros, Math.max(0, (d.litrosActuales || 0) + delta));
+          const cap = Number(d.capacidadLitros) || 0;
+          const rawNext = Math.max(0, (Number(d.litrosActuales) || 0) + delta);
+          const nextLiters = cap > 0 ? Math.min(cap, rawNext) : rawNext;
           const afterSub = adjustTankVarieties(
             d.variedades,
             existing.desgloseVariedades,
@@ -2259,6 +2767,10 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ...d,
             litrosActuales: nextLiters,
             anoCosecha: mergedEntrada.anada || d.anoCosecha,
+            vinoNombre:
+              nextLiters === 0
+                ? ''
+                : mergedEntrada.identificacionVino?.trim() || d.vinoNombre || '',
             estado: nextLiters === 0 ? ('Vacío' as const) : d.estado === 'Vacío' ? ('Fermentación Alcohólica' as const) : d.estado,
             variedades: afterAdd,
             ultimaOperacion: `Entrada uva vendimia (${mergedEntrada.kgTotales} kg)`,
@@ -2269,17 +2781,42 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
 
-    // Keep unedited APPCC L+D, APPCC Residuos, Elaboración vinculada & regulatory records synchronized
+    // Keep linked Elaboración in sync WITHOUT overwriting user-customized elaboration dates or IDs
     const linkedElabId = `ELAB-VEND-${id}`;
-    const hasLinkedElab = live.elaboraciones.some((el) => el.id === linkedElabId);
+    const existingLinkedElab = live.elaboraciones.find((el) => el.id === linkedElabId);
     const rebuiltLinkedElab = mergedEntrada.depositoDestinoId
       ? buildElaboracionFromEntradaUva(mergedEntrada)
       : null;
     const nextElabs = rebuiltLinkedElab
-      ? hasLinkedElab
-        ? live.elaboraciones.map((el) =>
-            el.id === linkedElabId ? { ...rebuiltLinkedElab, fechaRegistro: el.fechaRegistro } : el
-          )
+      ? existingLinkedElab
+        ? live.elaboraciones.map((el) => {
+            if (el.id !== linkedElabId) return el;
+            const userEditedFecha = Boolean(el.fecha && el.fecha !== existing.fecha);
+            return {
+              ...rebuiltLinkedElab,
+              fecha: userEditedFecha ? el.fecha : rebuiltLinkedElab.fecha,
+              identificacionVino:
+                updated.identificacionVino !== undefined
+                  ? updated.identificacionVino?.trim() || undefined
+                  : el.identificacionVino || rebuiltLinkedElab.identificacionVino,
+              gradoAlcoholico:
+                el.gradoAlcoholico !== undefined && el.gradoAlcoholico !== existing.gradoBaboBaume
+                  ? el.gradoAlcoholico
+                  : rebuiltLinkedElab.gradoAlcoholico,
+              densidad: el.densidad,
+              temperaturaC: el.temperaturaC,
+              sulfurosoLibre: el.sulfurosoLibre,
+              cantidadSulfitado: el.cantidadSulfitado,
+              detalleCorreccion: el.detalleCorreccion,
+              observaciones:
+                el.observaciones &&
+                !el.observaciones.startsWith('Origen: Despalillado') &&
+                !el.observaciones.startsWith('Procedencia: Prensa')
+                  ? el.observaciones
+                  : rebuiltLinkedElab.observaciones,
+              fechaRegistro: el.fechaRegistro,
+            };
+          })
         : [rebuiltLinkedElab, ...live.elaboraciones]
       : live.elaboraciones.filter((el) => el.id !== linkedElabId);
 
@@ -2382,15 +2919,26 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const entrada = live.entradasUva.find((e) => e.id === id);
     if (!entrada) return false;
 
+    const nextEntradas = live.entradasUva.filter((e) => e.id !== id);
+    const nextElabs = live.elaboraciones.filter((el) => el.id !== `ELAB-VEND-${id}`);
+
     const removedLiters = getEntradaLiters(entrada);
     const nextDepositos = entrada.depositoDestinoId
       ? live.depositos.map((d) => {
           if (d.id === entrada.depositoDestinoId) {
-            const newLiters = Math.max(0, d.litrosActuales - removedLiters);
+            const newLiters = Math.max(0, (Number(d.litrosActuales) || 0) - removedLiters);
+            const latest = recomputeTankLatestOp(
+              d.id,
+              nextEntradas,
+              nextElabs,
+              live.embotellados,
+              newLiters
+            );
             return {
               ...d,
               litrosActuales: newLiters,
               estado: newLiters === 0 ? ('Vacío' as const) : d.estado,
+              vinoNombre: newLiters === 0 ? '' : d.vinoNombre,
               variedades: adjustTankVarieties(
                 d.variedades,
                 entrada.desgloseVariedades,
@@ -2398,14 +2946,14 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 removedLiters,
                 -1
               ),
+              ultimaOperacion: latest.ultimaOperacion,
+              fechaUltimaOperacion: latest.fechaUltimaOperacion,
             };
           }
           return d;
         })
       : live.depositos;
 
-    const nextEntradas = live.entradasUva.filter((e) => e.id !== id);
-    const nextElabs = live.elaboraciones.filter((el) => el.id !== `ELAB-VEND-${id}`);
     const nextAppccLimpieza = live.appccLimpieza.filter(
       (l) => !(l.referenciaOperacionId === id && !l.editadoManualmente)
     );
@@ -2451,195 +2999,202 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   // CRUD: Elaboración
-  const addElaboracion = (
-    elabData: Omit<ElaboracionRegistro, 'id' | 'fechaRegistro'>
-  ): ElaboracionRegistro => {
+  const addElaboracionMulti = (
+    base: Omit<
+      ElaboracionRegistro,
+      'id' | 'fechaRegistro' | 'depositoDestinoId' | 'cantidadLitros' | 'identificacionVino'
+    >,
+    destinos: ElaboracionDestinoItem[]
+  ): ElaboracionRegistro[] => {
+    if (destinos.length === 0) return [];
     const live = getLiveState();
-    const newId = getNextSeqId(live.elaboraciones, `ELAB-${new Date().getFullYear()}-`, 3);
-    const newElab: ElaboracionRegistro = {
-      ...elabData,
-      id: newId,
-      fechaRegistro: new Date().toISOString(),
-    };
+    const year = new Date().getFullYear();
 
-    const nextElabs = [newElab, ...live.elaboraciones];
+    let runningElabs = [...live.elaboraciones];
+    let runningDepositos = [...live.depositos];
+    let runningAppccLd = [...live.appccLimpieza];
+    let runningAppccRes = [...live.appccResiduos];
+    let runningAeatPe = [...live.aeatProductoElaborado];
+    let runningMrL1Entradas = [...live.mrL1Entradas];
+    let runningMrL1Salidas = [...live.mrL1Salidas];
+    let runningMrL3Movimientos = [...live.mrL3Movimientos];
+    let runningMrL4Practicas = [...live.mrL4Practicas];
+    let runningMrL5Procesos = [...live.mrL5Procesos];
 
-    // Update origin & optional destination tank
-    const nextDepositos = live.depositos.map((d) => {
-      if (d.id === elabData.depositoOrigenId) {
-        let newLitros = d.litrosActuales;
-        if (elabData.destinoTipo === 'deposito' && elabData.depositoDestinoId !== d.id) {
-          newLitros = Math.max(0, d.litrosActuales - elabData.cantidadLitros);
-        } else if (elabData.destinoTipo === 'merma_limpieza') {
-          newLitros = Math.max(0, d.litrosActuales - elabData.cantidadLitros);
-        }
-
-        let newEstado = d.estado;
-        if (elabData.operacionRealizada.includes('Crianza')) newEstado = 'Crianza sobre lías';
-        else if (
-          elabData.operacionRealizada === 'Fin FA' ||
-          elabData.operacionRealizada === 'Descube/Prensado' ||
-          elabData.operacionRealizada.includes('trasiego') ||
-          elabData.operacionRealizada.includes('Trasiego')
-        )
-          newEstado = 'Estabilización / Reposo';
-        else if (elabData.operacionRealizada.includes('embotellar') || elabData.operacionRealizada.includes('abrillantado'))
-          newEstado = 'Listo para embotellar';
-
-        return {
-          ...d,
-          litrosActuales: newLitros,
-          estado: newLitros === 0 ? ('Vacío' as const) : newEstado,
-          ultimaOperacion: elabData.operacionRealizada,
-          fechaUltimaOperacion: elabData.fecha,
-        };
-      }
-
-      if (elabData.destinoTipo === 'deposito' && elabData.depositoDestinoId === d.id) {
-        const newLitros = Math.min(d.capacidadLitros, d.litrosActuales + elabData.cantidadLitros);
-        return {
-          ...d,
-          litrosActuales: newLitros,
-          anoCosecha: elabData.anada || d.anoCosecha,
-          estado: 'Estabilización / Reposo' as const,
-          ultimaOperacion: `Recepción ${elabData.operacionRealizada} desde ${elabData.depositoOrigenId}`,
-          fechaUltimaOperacion: elabData.fecha,
-        };
-      }
-
-      return d;
-    });
-
-    // APPCC Automático (L+D + salida de subproducto bagazo si Descube/Prensado de tintos)
+    const createdElabs: ElaboracionRegistro[] = [];
+    const createdLdIds: string[] = [];
+    const createdResIds: string[] = [];
     const responsableAppcc = live.bodegaConfig.responsableTecnico || 'Héctor Pérez Formoso';
-    const autoLd = buildLimpiezaForElaboracion(newElab, responsableAppcc);
-    const nuevosLd = autoLd.filter(
-      (n) =>
-        !live.appccLimpieza.some(
-          (e) =>
-            e.fecha === n.fecha &&
-            e.zonaEquipo.toUpperCase() === n.zonaEquipo.toUpperCase()
-        )
-    );
-    const nextAppccLimpieza = [...nuevosLd, ...live.appccLimpieza];
 
-    const autoRes = buildResiduoForElaboracion(
-      newElab,
-      live.entradasUva,
-      nextElabs,
-      responsableAppcc
-    );
-    const nextAppccResiduos = autoRes
-      ? [autoRes, ...live.appccResiduos]
-      : live.appccResiduos;
+    destinos.forEach((dest) => {
+      const newId = getNextSeqId(runningElabs, `ELAB-${year}-`, 3);
+      const newElab: ElaboracionRegistro = {
+        ...base,
+        id: newId,
+        depositoDestinoId:
+          base.destinoTipo === 'deposito' ? dest.depositoDestinoId : base.depositoOrigenId,
+        cantidadLitros: Number(dest.cantidadLitros) || 0,
+        identificacionVino: dest.identificacionVino?.trim() || undefined,
+        fechaRegistro: new Date().toISOString(),
+      };
 
-    // AEAT Automático using fresh nextDepositos
-    let nextAeatPe = live.aeatProductoElaborado;
-    if (
-      shouldElaboracionBeInAeat(newElab) &&
-      !live.aeatProductoElaborado.some((r) => r.origenMovimientoId === newElab.id)
-    ) {
-      const newRow = buildAeatProductoFromElaboracion(newElab, nextDepositos, live.bodegaConfig);
-      nextAeatPe = recalculateProductoElaboradoBalances([...live.aeatProductoElaborado, newRow]);
-    }
+      createdElabs.push(newElab);
+      runningElabs = [newElab, ...runningElabs];
+      runningDepositos = applyElaboracionToTanks(runningDepositos, newElab, 1);
 
-    // Medio Rural Automático using fresh nextDepositos
-    let nextMrL1Entradas = live.mrL1Entradas;
-    if (
-      shouldElaboracionGenerateL1Entrada(newElab) &&
-      !live.mrL1Entradas.some((r) => r.origenMovimientoId === newElab.id)
-    ) {
-      nextMrL1Entradas = [
-        ...live.mrL1Entradas,
-        buildMedioRuralL1EntradaFromElab(newElab, nextDepositos),
-      ].sort((a, b) => a.data.localeCompare(b.data));
-    }
+      const autoLd = buildLimpiezaForElaboracion(newElab, responsableAppcc);
+      const nuevosLd = autoLd.filter(
+        (n) =>
+          !runningAppccLd.some(
+            (e) =>
+              e.fecha === n.fecha &&
+              e.zonaEquipo.toUpperCase() === n.zonaEquipo.toUpperCase()
+          )
+      );
+      nuevosLd.forEach((l) => createdLdIds.push(l.id));
+      runningAppccLd = [...nuevosLd, ...runningAppccLd];
 
-    let nextMrL1Salidas = live.mrL1Salidas;
-    if (
-      shouldElaboracionGenerateL1Salida(newElab) &&
-      !live.mrL1Salidas.some((r) => r.origenMovimientoId === newElab.id)
-    ) {
-      nextMrL1Salidas = [
-        ...live.mrL1Salidas,
-        buildMedioRuralL1SalidaFromElab(newElab, nextDepositos),
-      ].sort((a, b) => a.data.localeCompare(b.data));
-    }
+      const autoRes = buildResiduoForElaboracion(
+        newElab,
+        live.entradasUva,
+        runningElabs,
+        responsableAppcc
+      );
+      if (autoRes) {
+        createdResIds.push(autoRes.id);
+        runningAppccRes = [autoRes, ...runningAppccRes];
+      }
 
-    let nextMrL3Movimientos = live.mrL3Movimientos;
-    if (
-      shouldElaboracionBeInLibro3(newElab) &&
-      !live.mrL3Movimientos.some((r) => r.origenMovimientoId === newElab.id)
-    ) {
-      nextMrL3Movimientos = [
-        ...live.mrL3Movimientos,
-        buildMedioRuralL3FromElaboracion(newElab, live.bodegaConfig),
-      ].sort((a, b) => a.data.localeCompare(b.data));
-    }
+      if (
+        shouldElaboracionBeInAeat(newElab) &&
+        !runningAeatPe.some((r) => r.origenMovimientoId === newElab.id)
+      ) {
+        const newRow = buildAeatProductoFromElaboracion(
+          newElab,
+          runningDepositos,
+          live.bodegaConfig
+        );
+        runningAeatPe = recalculateProductoElaboradoBalances([...runningAeatPe, newRow]);
+      }
 
-    let nextMrL4Practicas = live.mrL4Practicas;
-    if (
-      shouldElaboracionBeInLibro4(newElab) &&
-      !live.mrL4Practicas.some((r) => r.origenMovimientoId === newElab.id)
-    ) {
-      nextMrL4Practicas = [
-        ...live.mrL4Practicas,
-        buildMedioRuralL4FromElaboracion(newElab, nextDepositos),
-      ].sort((a, b) => a.data.localeCompare(b.data));
-    }
+      if (
+        shouldElaboracionGenerateL1Entrada(newElab) &&
+        !runningMrL1Entradas.some((r) => r.origenMovimientoId === newElab.id)
+      ) {
+        runningMrL1Entradas = [
+          ...runningMrL1Entradas,
+          buildMedioRuralL1EntradaFromElab(newElab, runningDepositos),
+        ].sort((a, b) => a.data.localeCompare(b.data));
+      }
 
-    let nextMrL5Procesos = live.mrL5Procesos;
-    if (
-      shouldElaboracionBeInLibro5(newElab) &&
-      !live.mrL5Procesos.some((r) => r.origenMovimientoId === newElab.id)
-    ) {
-      nextMrL5Procesos = reindexLibro5Procesos([
-        ...live.mrL5Procesos,
-        buildMedioRuralL5FromElaboracion(newElab, nextDepositos),
-      ]);
-    }
+      if (
+        shouldElaboracionGenerateL1Salida(newElab) &&
+        !runningMrL1Salidas.some((r) => r.origenMovimientoId === newElab.id)
+      ) {
+        runningMrL1Salidas = [
+          ...runningMrL1Salidas,
+          buildMedioRuralL1SalidaFromElab(newElab, runningDepositos),
+        ].sort((a, b) => a.data.localeCompare(b.data));
+      }
+
+      if (
+        shouldElaboracionBeInLibro3(newElab) &&
+        !runningMrL3Movimientos.some((r) => r.origenMovimientoId === newElab.id)
+      ) {
+        runningMrL3Movimientos = [
+          ...runningMrL3Movimientos,
+          buildMedioRuralL3FromElaboracion(newElab, live.bodegaConfig),
+        ].sort((a, b) => a.data.localeCompare(b.data));
+      }
+
+      if (
+        shouldElaboracionBeInLibro4(newElab) &&
+        !runningMrL4Practicas.some((r) => r.origenMovimientoId === newElab.id)
+      ) {
+        runningMrL4Practicas = [
+          ...runningMrL4Practicas,
+          buildMedioRuralL4FromElaboracion(newElab, runningDepositos),
+        ].sort((a, b) => a.data.localeCompare(b.data));
+      }
+
+      if (
+        shouldElaboracionBeInLibro5(newElab) &&
+        !runningMrL5Procesos.some((r) => r.origenMovimientoId === newElab.id)
+      ) {
+        runningMrL5Procesos = reindexLibro5Procesos([
+          ...runningMrL5Procesos,
+          buildMedioRuralL5FromElaboracion(newElab, runningDepositos),
+        ]);
+      }
+    });
 
     currentStateRef.current = {
       ...live,
-      elaboraciones: nextElabs,
-      depositos: nextDepositos,
-      appccLimpieza: nextAppccLimpieza,
-      appccResiduos: nextAppccResiduos,
-      aeatProductoElaborado: nextAeatPe,
-      mrL1Entradas: nextMrL1Entradas,
-      mrL1Salidas: nextMrL1Salidas,
-      mrL3Movimientos: nextMrL3Movimientos,
-      mrL4Practicas: nextMrL4Practicas,
-      mrL5Procesos: nextMrL5Procesos,
+      elaboraciones: runningElabs,
+      depositos: runningDepositos,
+      appccLimpieza: runningAppccLd,
+      appccResiduos: runningAppccRes,
+      aeatProductoElaborado: runningAeatPe,
+      mrL1Entradas: runningMrL1Entradas,
+      mrL1Salidas: runningMrL1Salidas,
+      mrL3Movimientos: runningMrL3Movimientos,
+      mrL4Practicas: runningMrL4Practicas,
+      mrL5Procesos: runningMrL5Procesos,
     };
 
-    setElaboraciones(nextElabs);
-    setDepositos(nextDepositos);
-    setAppccLimpieza(nextAppccLimpieza);
-    if (autoRes) setAppccResiduos(nextAppccResiduos);
-    setAeatProductoElaborado(nextAeatPe);
-    setMrL1Entradas(nextMrL1Entradas);
-    setMrL1Salidas(nextMrL1Salidas);
-    setMrL3Movimientos(nextMrL3Movimientos);
-    setMrL4Practicas(nextMrL4Practicas);
-    setMrL5Procesos(nextMrL5Procesos);
+    setElaboraciones(runningElabs);
+    setDepositos(runningDepositos);
+    setAppccLimpieza(runningAppccLd);
+    if (createdResIds.length > 0) setAppccResiduos(runningAppccRes);
+    setAeatProductoElaborado(runningAeatPe);
+    setMrL1Entradas(runningMrL1Entradas);
+    setMrL1Salidas(runningMrL1Salidas);
+    setMrL3Movimientos(runningMrL3Movimientos);
+    setMrL4Practicas(runningMrL4Practicas);
+    setMrL5Procesos(runningMrL5Procesos);
 
-    if (autoRes) markRecordsDirty('appcc_residuos', [autoRes.id]);
-    markRecordsDirty('appcc_limpieza', nuevosLd.map((l) => l.id));
-    markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
-    markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, nextMrL1Entradas));
-    markRecordsDirty('mr_l1_salidas', getChangedRecordIds(live.mrL1Salidas, nextMrL1Salidas));
-    markRecordsDirty('mr_l3_movimientos', getChangedRecordIds(live.mrL3Movimientos, nextMrL3Movimientos));
-    markRecordsDirty('mr_l4_practicas', getChangedRecordIds(live.mrL4Practicas, nextMrL4Practicas));
-    markRecordsDirty('mr_l5_procesos', getChangedRecordIds(live.mrL5Procesos, nextMrL5Procesos));
+    markRecordsDirty('elaboraciones', createdElabs.map((e) => e.id));
+    if (createdResIds.length > 0) markRecordsDirty('appcc_residuos', createdResIds);
+    markRecordsDirty('appcc_limpieza', createdLdIds);
+    markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, runningAeatPe));
+    markRecordsDirty('mr_l1_entradas', getChangedRecordIds(live.mrL1Entradas, runningMrL1Entradas));
+    markRecordsDirty('mr_l1_salidas', getChangedRecordIds(live.mrL1Salidas, runningMrL1Salidas));
+    markRecordsDirty('mr_l3_movimientos', getChangedRecordIds(live.mrL3Movimientos, runningMrL3Movimientos));
+    markRecordsDirty('mr_l4_practicas', getChangedRecordIds(live.mrL4Practicas, runningMrL4Practicas));
+    markRecordsDirty('mr_l5_procesos', getChangedRecordIds(live.mrL5Procesos, runningMrL5Procesos));
 
-    return newElab;
+    return createdElabs;
+  };
+
+  const addElaboracion = (
+    elabData: Omit<ElaboracionRegistro, 'id' | 'fechaRegistro'>
+  ): ElaboracionRegistro => {
+    const { depositoDestinoId, cantidadLitros, identificacionVino, ...base } = elabData;
+    const created = addElaboracionMulti(base, [
+      {
+        depositoDestinoId: depositoDestinoId || elabData.depositoOrigenId,
+        cantidadLitros,
+        identificacionVino,
+      },
+    ]);
+    return created[0];
   };
 
   const updateElaboracion = (id: string, updated: Partial<ElaboracionRegistro>) => {
     const live = getLiveState();
+    const prevElab = live.elaboraciones.find((el) => el.id === id);
     const nextElabs = live.elaboraciones.map((el) => (el.id === id ? { ...el, ...updated } : el));
     const edited = nextElabs.find((el) => el.id === id);
+
+    let nextDepositos = live.depositos;
+    if (prevElab && edited) {
+      const afterReverse = applyElaboracionToTanks(live.depositos, prevElab, -1, {
+        entradas: live.entradasUva,
+        elaboraciones: nextElabs,
+        embotellados: live.embotellados,
+      });
+      nextDepositos = applyElaboracionToTanks(afterReverse, edited, 1);
+    }
 
     let nextAppccLimpieza = live.appccLimpieza;
     let nextAppccResiduos = live.appccResiduos;
@@ -2682,7 +3237,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (!hasRow) {
           const newRow = buildAeatProductoFromElaboracion(
             edited,
-            live.depositos,
+            nextDepositos,
             live.bodegaConfig
           );
           nextAeatPe = recalculateProductoElaboradoBalances([...live.aeatProductoElaborado, newRow]);
@@ -2694,7 +3249,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               elaboraciones: nextElabs,
               embotellados: live.embotellados,
               salidas: live.salidas,
-              depositos: live.depositos,
+              depositos: nextDepositos,
               config: live.bodegaConfig,
             },
             { addMissing: false, updateExisting: true }
@@ -2715,7 +3270,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           entradasUva: live.entradasUva,
           elaboraciones: nextElabs,
           embotellados: live.embotellados,
-          depositos: live.depositos,
+          depositos: nextDepositos,
         },
         { addMissing: true, updateExisting: true, pruneDeleted: true }
       );
@@ -2729,7 +3284,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       );
       nextMrL4Practicas = syncMedioRuralLibro4(
         live.mrL4Practicas,
-        { elaboraciones: nextElabs, depositos: live.depositos },
+        { elaboraciones: nextElabs, depositos: nextDepositos },
         { addMissing: true, updateExisting: true, pruneDeleted: true }
       );
       nextMrL5Procesos = syncMedioRuralLibro5(
@@ -2737,7 +3292,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         {
           entradasUva: live.entradasUva,
           elaboraciones: nextElabs,
-          depositos: live.depositos,
+          depositos: nextDepositos,
         },
         { addMissing: true, updateExisting: true, pruneDeleted: true }
       );
@@ -2746,6 +3301,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentStateRef.current = {
       ...live,
       elaboraciones: nextElabs,
+      depositos: nextDepositos,
       appccLimpieza: nextAppccLimpieza,
       appccResiduos: nextAppccResiduos,
       aeatProductoElaborado: nextAeatPe,
@@ -2757,6 +3313,9 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     setElaboraciones(nextElabs);
+    if (nextDepositos !== live.depositos) {
+      setDepositos(nextDepositos);
+    }
     if (edited) {
       setAppccLimpieza(nextAppccLimpieza);
       setAppccResiduos(nextAppccResiduos);
@@ -2767,6 +3326,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setMrL4Practicas(nextMrL4Practicas);
       setMrL5Procesos(nextMrL5Procesos);
 
+      markRecordsDirty('depositos', getChangedRecordIds(live.depositos, nextDepositos));
       markRecordsDirty('appcc_limpieza', getChangedRecordIds(live.appccLimpieza, nextAppccLimpieza));
       markRecordsDirty('appcc_residuos', getChangedRecordIds(live.appccResiduos, nextAppccResiduos));
       markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
@@ -2780,7 +3340,16 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const deleteElaboracion = (id: string): boolean => {
     const live = getLiveState();
+    const target = live.elaboraciones.find((el) => el.id === id);
+    if (!target) return false;
+
     const nextElabs = live.elaboraciones.filter((el) => el.id !== id);
+    const nextDepositos = applyElaboracionToTanks(live.depositos, target, -1, {
+      entradas: live.entradasUva,
+      elaboraciones: nextElabs,
+      embotellados: live.embotellados,
+    });
+
     const nextAppccLimpieza = live.appccLimpieza.filter(
       (l) => !(l.referenciaOperacionId === id && !l.editadoManualmente)
     );
@@ -2811,6 +3380,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentStateRef.current = {
       ...live,
       elaboraciones: nextElabs,
+      depositos: nextDepositos,
       appccLimpieza: nextAppccLimpieza,
       appccResiduos: nextAppccResiduos,
       aeatProductoElaborado: nextAeatPe,
@@ -2822,6 +3392,10 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     setElaboraciones(nextElabs);
+    if (nextDepositos !== live.depositos) {
+      setDepositos(nextDepositos);
+      markRecordsDirty('depositos', getChangedRecordIds(live.depositos, nextDepositos));
+    }
     setAppccLimpieza(nextAppccLimpieza);
     setAppccResiduos(nextAppccResiduos);
     setAeatProductoElaborado(nextAeatPe);
@@ -2830,6 +3404,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setMrL3Movimientos(nextMrL3Movimientos);
     setMrL4Practicas(nextMrL4Practicas);
     setMrL5Procesos(nextMrL5Procesos);
+    markRecordsDirty('aeat_producto_elaborado', getChangedRecordIds(live.aeatProductoElaborado, nextAeatPe));
+    markRecordsDirty('mr_l5_procesos', getChangedRecordIds(live.mrL5Procesos, nextMrL5Procesos));
     return true;
   };
 
@@ -2854,10 +3430,12 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // 1. Discount liters from origin tank
     const nextDepositos = live.depositos.map((d) => {
       if (d.id === embData.depositoProcedenciaId) {
-        const rest = Math.max(0, d.litrosActuales - embData.cantidadLitros);
+        const rest = Math.max(0, (Number(d.litrosActuales) || 0) - embData.cantidadLitros);
         return {
           ...d,
           litrosActuales: rest,
+          variedades: rest === 0 ? [] : scaleTankVarietiesForNewLiters(d.variedades, rest),
+          vinoNombre: rest === 0 ? '' : embData.identificacionVino?.trim() || d.vinoNombre,
           estado: rest === 0 ? ('Vacío' as const) : d.estado,
           ultimaOperacion: `Embotellado Lote ${embData.lote} (${botellasCalc} bot)`,
           fechaUltimaOperacion: embData.fecha,
@@ -3077,11 +3655,26 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (emb) {
       nextInsumos = live.insumosMovimientos.filter((m) => m.embotelladoLoteAsociado !== emb.lote);
       if (emb.depositoProcedenciaId) {
+        const remainingEmbs = live.embotellados.filter((e) => e.id !== id);
         nextDepositos = live.depositos.map((d) => {
           if (d.id === emb.depositoProcedenciaId) {
+            const cap = Number(d.capacidadLitros) || 0;
+            const restored = (Number(d.litrosActuales) || 0) + emb.cantidadLitros;
+            const newLitros = cap > 0 ? Math.min(cap, restored) : restored;
+            const latest = recomputeTankLatestOp(
+              d.id,
+              live.entradasUva,
+              live.elaboraciones,
+              remainingEmbs,
+              newLitros
+            );
             return {
               ...d,
-              litrosActuales: Math.min(d.capacidadLitros, d.litrosActuales + emb.cantidadLitros),
+              litrosActuales: newLitros,
+              estado: d.estado === 'Vacío' && newLitros > 0 ? ('Listo para embotellar' as const) : d.estado,
+              vinoNombre: d.vinoNombre?.trim() || emb.identificacionVino?.trim() || '',
+              ultimaOperacion: latest.ultimaOperacion,
+              fechaUltimaOperacion: latest.fechaUltimaOperacion,
             };
           }
           return d;
@@ -4379,10 +4972,12 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         deleteDeposito,
         entradasUva,
         addEntradaUva,
+        addEntradasUvaBatch,
         updateEntradaUva,
         deleteEntradaUva,
         elaboraciones,
         addElaboracion,
+        addElaboracionMulti,
         updateElaboracion,
         deleteElaboracion,
         embotellados,
