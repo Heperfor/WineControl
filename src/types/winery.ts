@@ -147,7 +147,21 @@ export interface EntradaUva {
   tipoVino: TipoVino;
   anada?: number;
   gradoBaboBaume?: number;
+  identificacionVino?: string;
   fechaRegistro: string;
+}
+
+export interface EntradaDestinoAllocation {
+  depositoDestinoId: string;
+  litrosMosto: number;
+  tipoRecipiente?: TipoRecipiente;
+  identificacionVino?: string;
+}
+
+export interface ElaboracionDestinoItem {
+  depositoDestinoId: string;
+  cantidadLitros: number;
+  identificacionVino?: string;
 }
 
 export interface ElaboracionRegistro {
@@ -167,6 +181,7 @@ export interface ElaboracionRegistro {
   temperaturaC?: number;
   densidad?: number;
   sulfurosoLibre?: number; // mg/L
+  identificacionVino?: string;
   observaciones?: string;
   fechaRegistro: string;
 }
@@ -195,6 +210,7 @@ export interface EmbotelladoRegistro {
   graduacionAlcoholicaVol?: number;
   insumos: InsumosUtilizadosEmbotellado;
   botellasDisponibles: number; // Disminuye con las salidas
+  identificacionVino?: string;
   observaciones?: string;
   fechaRegistro: string;
 }
