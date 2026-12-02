@@ -40,6 +40,7 @@ import {
   initialMedioRuralL3SumaAnterior,
 } from '../data/initialData';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
+import { embedWineIdInObs, extractWineIdFromObs } from './wineType';
 
 export const SYNC_TABLES = [
   'bodega_config',
@@ -292,7 +293,7 @@ const toElaboracionRow = (el: ElaboracionRegistro) => ({
   temperatura_c: el.temperaturaC ?? null,
   densidad: el.densidad ?? null,
   sulfuroso_libre: el.sulfurosoLibre ?? null,
-  observaciones: el.observaciones ?? null,
+  observaciones: embedWineIdInObs(el.observaciones, el.identificacionVino) ?? null,
   fecha_registro: el.fechaRegistro || new Date().toISOString(),
 });
 
@@ -310,7 +311,7 @@ const toEmbotelladoRow = (emb: EmbotelladoRegistro) => ({
   graduacion_alcoholica_vol: emb.graduacionAlcoholicaVol ?? null,
   insumos: emb.insumos,
   botellas_disponibles: toNum(emb.botellasDisponibles),
-  observaciones: emb.observaciones ?? null,
+  observaciones: embedWineIdInObs(emb.observaciones, emb.identificacionVino) ?? null,
   fecha_registro: emb.fechaRegistro || new Date().toISOString(),
 });
 
@@ -810,50 +811,58 @@ const fromEntradaUvaRow = (r: any): EntradaUva => ({
   fechaRegistro: toStr(r.fecha_registro),
 });
 
-const fromElaboracionRow = (r: any): ElaboracionRegistro => ({
-  id: toStr(r.id),
-  fecha: toStr(r.fecha),
-  depositoOrigenId: toStr(r.deposito_origen_id),
-  depositoDestinoId: toOptStr(r.deposito_destino_id),
-  destinoTipo: r.destino_tipo,
-  cantidadLitros: toNum(r.cantidad_litros),
-  operacionRealizada: r.operacion_realizada,
-  tipoVino: r.tipo_vino,
-  anada: toOptNum(r.anada),
-  gradoAlcoholico: toOptNum(r.grado_alcoholico),
-  cantidadSulfitado: toOptStr(r.cantidad_sulfitado),
-  detalleCorreccion: toOptStr(r.detalle_correccion),
-  porcentajesVariedades: Array.isArray(r.porcentajes_variedades) ? r.porcentajes_variedades : [],
-  temperaturaC: toOptNum(r.temperatura_c),
-  densidad: toOptNum(r.densidad),
-  sulfurosoLibre: toOptNum(r.sulfuroso_libre),
-  observaciones: toOptStr(r.observaciones),
-  fechaRegistro: toStr(r.fecha_registro),
-});
+const fromElaboracionRow = (r: any): ElaboracionRegistro => {
+  const { wineId, cleanObs } = extractWineIdFromObs(toOptStr(r.observaciones));
+  return {
+    id: toStr(r.id),
+    fecha: toStr(r.fecha),
+    depositoOrigenId: toStr(r.deposito_origen_id),
+    depositoDestinoId: toOptStr(r.deposito_destino_id),
+    destinoTipo: r.destino_tipo,
+    cantidadLitros: toNum(r.cantidad_litros),
+    operacionRealizada: r.operacion_realizada,
+    tipoVino: r.tipo_vino,
+    anada: toOptNum(r.anada),
+    gradoAlcoholico: toOptNum(r.grado_alcoholico),
+    cantidadSulfitado: toOptStr(r.cantidad_sulfitado),
+    detalleCorreccion: toOptStr(r.detalle_correccion),
+    porcentajesVariedades: Array.isArray(r.porcentajes_variedades) ? r.porcentajes_variedades : [],
+    temperaturaC: toOptNum(r.temperatura_c),
+    densidad: toOptNum(r.densidad),
+    sulfurosoLibre: toOptNum(r.sulfuroso_libre),
+    identificacionVino: wineId,
+    observaciones: cleanObs || undefined,
+    fechaRegistro: toStr(r.fecha_registro),
+  };
+};
 
-const fromEmbotelladoRow = (r: any): EmbotelladoRegistro => ({
-  id: toStr(r.id),
-  fecha: toStr(r.fecha),
-  marca: r.marca,
-  tipoVino: r.tipo_vino ?? undefined,
-  anada: toOptNum(r.anada),
-  depositoProcedenciaId: toStr(r.deposito_procedencia_id),
-  cantidadLitros: toNum(r.cantidad_litros),
-  cantidadBotellas075: toNum(r.cantidad_botellas_075),
-  etiquetado: Boolean(r.etiquetado),
-  lote: toStr(r.lote),
-  graduacionAlcoholicaVol: toOptNum(r.graduacion_alcoholica_vol),
-  insumos: r.insumos || {
-    tipoCorcho: 'natural',
-    tipoBotella: 'verde',
-    lacre: false,
-    tipoEtiqueta: 'xouba',
-    tipoCaja: '6 botellas',
-  },
-  botellasDisponibles: toNum(r.botellas_disponibles),
-  observaciones: toOptStr(r.observaciones),
-  fechaRegistro: toStr(r.fecha_registro),
-});
+const fromEmbotelladoRow = (r: any): EmbotelladoRegistro => {
+  const { wineId, cleanObs } = extractWineIdFromObs(toOptStr(r.observaciones));
+  return {
+    id: toStr(r.id),
+    fecha: toStr(r.fecha),
+    marca: r.marca,
+    tipoVino: r.tipo_vino ?? undefined,
+    anada: toOptNum(r.anada),
+    depositoProcedenciaId: toStr(r.deposito_procedencia_id),
+    cantidadLitros: toNum(r.cantidad_litros),
+    cantidadBotellas075: toNum(r.cantidad_botellas_075),
+    etiquetado: Boolean(r.etiquetado),
+    lote: toStr(r.lote),
+    graduacionAlcoholicaVol: toOptNum(r.graduacion_alcoholica_vol),
+    insumos: r.insumos || {
+      tipoCorcho: 'natural',
+      tipoBotella: 'verde',
+      lacre: false,
+      tipoEtiqueta: 'xouba',
+      tipoCaja: '6 botellas',
+    },
+    botellasDisponibles: toNum(r.botellas_disponibles),
+    identificacionVino: wineId,
+    observaciones: cleanObs || undefined,
+    fechaRegistro: toStr(r.fecha_registro),
+  };
+};
 
 const fromSalidaRow = (r: any): SalidaRegistro => ({
   id: toStr(r.id),

@@ -168,3 +168,80 @@ export const TIPO_VINO_THEME: Record<
     dot: 'bg-red-500',
   },
 };
+
+const WINE_ID_TAG_REGEX = /\[ID:\s*([^\]]+)\]\s*/gi;
+
+export const extractWineIdFromObs = (
+  obs?: string
+): { wineId?: string; cleanObs: string } => {
+  if (!obs) return { wineId: undefined, cleanObs: '' };
+  let extracted: string | undefined;
+  const cleanObs = obs
+    .replace(WINE_ID_TAG_REGEX, (_match, captured) => {
+      if (!extracted && typeof captured === 'string') {
+        const trimmed = captured.trim();
+        if (trimmed) extracted = trimmed;
+      }
+      return '';
+    })
+    .trim();
+  return { wineId: extracted, cleanObs };
+};
+
+export const embedWineIdInObs = (
+  obs?: string,
+  wineId?: string
+): string | undefined => {
+  const { cleanObs } = extractWineIdFromObs(obs);
+  const cleanId = (wineId || '').replace(/[\[\]]/g, '').trim();
+  if (!cleanId) return cleanObs || undefined;
+  return cleanObs ? `[ID: ${cleanId}] ${cleanObs}` : `[ID: ${cleanId}]`;
+};
+
+export const resolveElaboracionWineId = (
+  el: ElaboracionRegistro,
+  depositos: Deposito[]
+): string => {
+  if (el.identificacionVino?.trim()) return el.identificacionVino.trim();
+  if (el.destinoTipo === 'deposito' && el.depositoDestinoId) {
+    const destDep = depositos.find((d) => d.id === el.depositoDestinoId);
+    if (destDep?.vinoNombre?.trim()) return destDep.vinoNombre.trim();
+  }
+  const origDep = depositos.find((d) => d.id === el.depositoOrigenId);
+  return origDep?.vinoNombre?.trim() || '';
+};
+
+export const resolveEmbotelladoWineId = (
+  emb: EmbotelladoRegistro,
+  ctx: {
+    elaboraciones: ElaboracionRegistro[];
+    depositos: Deposito[];
+  }
+): string => {
+  if (emb.identificacionVino?.trim()) return emb.identificacionVino.trim();
+
+  const sortedElabs = [...ctx.elaboraciones]
+    .filter(
+      (el) =>
+        (el.depositoDestinoId === emb.depositoProcedenciaId ||
+          el.depositoOrigenId === emb.depositoProcedenciaId) &&
+        Boolean(el.identificacionVino?.trim())
+    )
+    .sort(
+      (a, b) =>
+        (b.fecha || '').localeCompare(a.fecha || '') ||
+        (b.fechaRegistro || '').localeCompare(a.fechaRegistro || '')
+    );
+
+  const beforeOrOnDate = sortedElabs.find((el) => (el.fecha || '') <= (emb.fecha || '9999-12-31'));
+  if (beforeOrOnDate?.identificacionVino?.trim()) {
+    return beforeOrOnDate.identificacionVino.trim();
+  }
+  if (sortedElabs[0]?.identificacionVino?.trim()) {
+    return sortedElabs[0].identificacionVino.trim();
+  }
+
+  const dep = ctx.depositos.find((d) => d.id === emb.depositoProcedenciaId);
+  return dep?.vinoNombre?.trim() || '';
+};
+
