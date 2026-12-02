@@ -23,6 +23,7 @@ import {
   SalidaRegistro,
 } from '../types/winery';
 import { exportLotAuditDossierPDF } from '../utils/exportUtils';
+import { resolveElaboracionWineId, resolveEmbotelladoWineId } from '../utils/wineType';
 
 interface TrazabilidadViewProps {
   initialLote?: string;
@@ -1013,7 +1014,9 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                 </div>
 
                 {traceGraph.embotellados.length > 0 ? (
-                  traceGraph.embotellados.map((emb) => (
+                  traceGraph.embotellados.map((emb) => {
+                    const wineId = resolveEmbotelladoWineId(emb, { elaboraciones, depositos });
+                    return (
                     <button
                       key={emb.id}
                       ref={setNodeRef(`node-emb-${emb.id}`)}
@@ -1031,8 +1034,13 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                         </span>
                         <span className="text-[11px] text-stone-500">{emb.fecha}</span>
                       </div>
-                      <div className="font-serif-wine font-bold text-sm text-stone-900 mt-1.5">
-                        {emb.marca}
+                      <div className="font-serif-wine font-bold text-sm text-stone-900 mt-1.5 flex items-center justify-between gap-1">
+                        <span>{emb.marca}</span>
+                        {wineId && (
+                          <span className="font-mono text-[10px] font-bold text-amber-900 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                            ID: {wineId}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs font-bold text-rose-900 mt-0.5 tabular-nums">
                         {emb.cantidadBotellas075.toLocaleString('es-ES')} bot. ({emb.cantidadLitros} L)
@@ -1045,7 +1053,8 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                         {emb.insumos.lacre ? ' · Lacre' : ''}
                       </div>
                     </button>
-                  ))
+                    );
+                  })
                 ) : (
                   <div className="p-3.5 rounded-2xl border border-dashed border-amber-300 bg-amber-50/40 text-xs text-amber-900">
                     <div className="font-bold">Pendiente de embotellar</div>
@@ -1398,7 +1407,9 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
 
         {traceGraph.elaboraciones.length > 0 ? (
           <div className="space-y-2">
-            {traceGraph.elaboraciones.map((el) => (
+            {traceGraph.elaboraciones.map((el) => {
+              const elWineId = resolveElaboracionWineId(el, depositos);
+              return (
               <div
                 key={el.id}
                 className="p-3 bg-stone-50 rounded-xl border border-stone-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
@@ -1406,6 +1417,11 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                 <div>
                   <div className="font-bold text-stone-900 flex flex-wrap items-center gap-2">
                     <span>{el.operacionRealizada}</span>
+                    {elWineId && (
+                      <span className="font-mono text-[11px] font-bold text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                        ID: {elWineId}
+                      </span>
+                    )}
                     {el.tipoVino && (
                       <span className="text-[11px] font-semibold text-stone-700 bg-stone-200/70 px-2 py-0.5 rounded">
                         {el.tipoVino}
@@ -1433,7 +1449,8 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                     .join(', ')}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <p className="text-xs text-stone-500 italic">

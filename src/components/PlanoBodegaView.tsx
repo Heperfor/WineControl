@@ -187,6 +187,7 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
   const [isTransferOpen, setIsTransferOpen] = useState(false);
   const [transferTargetId, setTransferTargetId] = useState('');
   const [transferLitros, setTransferLitros] = useState(0);
+  const [transferWineId, setTransferWineId] = useState('');
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
   // Add vessel modal
@@ -335,10 +336,11 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
 
   const openQuickTransfer = (dep: Deposito) => {
     const candidate = depositos.find(
-      (d) => d.id !== dep.id && d.capacidadLitros - d.litrosActuales > 0
+      (d) => d.id !== dep.id && (Number(d.capacidadLitros) || 0) - (Number(d.litrosActuales) || 0) > 0
     );
     setTransferTargetId(candidate?.id || '');
-    setTransferLitros(dep.litrosActuales);
+    setTransferLitros(Number(dep.litrosActuales) || 0);
+    setTransferWineId(dep.vinoNombre || '');
     setIsTransferOpen(true);
     setIsEditingDep(false);
   };
@@ -346,7 +348,8 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
   const handleConfirmTransfer = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDep || !transferTargetId || transferLitros <= 0) return;
-    const litros = Math.min(selectedDep.litrosActuales, transferLitros);
+    const litros = Math.min(Number(selectedDep.litrosActuales) || 0, Number(transferLitros) || 0);
+    if (litros <= 0) return;
     const pcts =
       selectedDep.variedades.length > 0
         ? selectedDep.variedades.map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }))
@@ -361,16 +364,8 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
       cantidadLitros: litros,
       operacionRealizada: 'Trasiego y desborre',
       porcentajesVariedades: pcts,
+      identificacionVino: transferWineId.trim() || selectedDep.vinoNombre || undefined,
     });
-
-    // Also propagate wine name if destination was empty
-    const targetDep = depositos.find((d) => d.id === transferTargetId);
-    if (targetDep && !targetDep.vinoNombre && selectedDep.vinoNombre) {
-      updateDeposito(transferTargetId, {
-        vinoNombre: selectedDep.vinoNombre,
-        variedades: selectedDep.variedades,
-      });
-    }
 
     setIsTransferOpen(false);
     showToast(`Trasegados ${litros} L de ${selectedDep.codigo} a ${transferTargetId}.`);
@@ -674,6 +669,19 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
               value={transferLitros || ''}
               onChange={(e) => setTransferLitros(Number(e.target.value))}
               className="w-full px-3 py-2 border border-stone-300 rounded-xl font-bold tabular-nums"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-stone-600 mb-1">
+              ID Vino en destino (opcional)
+            </label>
+            <input
+              type="text"
+              placeholder="Ej. Xouba 2026"
+              value={transferWineId}
+              onChange={(e) => setTransferWineId(e.target.value)}
+              className="w-full px-3 py-2 border border-stone-300 rounded-xl"
             />
           </div>
 
@@ -1032,6 +1040,21 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
                       strokeWidth="1"
                     />
                   </pattern>
+                  {depositos.map((dep) => {
+                    const pos = dep.plano || { x: 685, y: 380, zona: 'nave', forma: 'cilindro' };
+                    const forma = pos.forma || MATERIAL_STYLE[dep.tipoRecipiente].defaultForma;
+                    const r = getVesselRadius(Number(dep.capacidadLitros) || 0);
+                    const clipId = `clip-vessel-${dep.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                    return forma === 'barrica' ? (
+                      <clipPath key={clipId} id={clipId}>
+                        <rect x="-51" y="-31" width="102" height="62" rx="28" />
+                      </clipPath>
+                    ) : (
+                      <clipPath key={clipId} id={clipId}>
+                        <circle cx="0" cy="0" r={r} />
+                      </clipPath>
+                    );
+                  })}
                 </defs>
 
                 {/* Architectural Floor Grid */}
@@ -1130,12 +1153,15 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
                   const pos = dep.plano || { x: 685, y: 380, zona: 'nave', forma: 'cilindro' };
                   const forma = pos.forma || MATERIAL_STYLE[dep.tipoRecipiente].defaultForma;
                   const matStyle = MATERIAL_STYLE[dep.tipoRecipiente] || MATERIAL_STYLE['Inox'];
-                  const wineColors = getWineFillColors(dep);
-                  const fillPct =
-                    dep.capacidadLitros > 0
-                      ? Math.min(1, Math.max(0, dep.litrosActuales / dep.capacidadLitros))
+                  const litrosActuales = Number(dep.litrosActuales) || 0;
+                  const capacidadLitros = Number(dep.capacidadLitros) || 0;
+                  const wineColors = getWineFillColors({ ...dep, litrosActuales, capacidadLitros });
+                  const rawPct =
+                    capacidadLitros > 0
+                      ? Math.min(1, Math.max(0, litrosActuales / capacidadLitros))
                       : 0;
-                  const r = getVesselRadius(dep.capacidadLitros);
+                  const fillPct = litrosActuales > 0 ? Math.max(0.1, rawPct) : 0;
+                  const r = getVesselRadius(capacidadLitros);
                   const isSelected = dep.id === selectedDep?.id;
                   const clipId = `clip-vessel-${dep.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
                   const isSmall = r <= 27;
@@ -1183,12 +1209,6 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
                       {/* BARREL SHAPE (B1, B2, B3 or any Barrica) */}
                       {forma === 'barrica' ? (
                         <g>
-                          <defs>
-                            <clipPath id={clipId}>
-                              <rect x="-51" y="-31" width="102" height="62" rx="28" />
-                            </clipPath>
-                          </defs>
-
                           {/* Base empty barrel interior */}
                           <rect
                             x="-51"
@@ -1269,18 +1289,12 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
                             textAnchor="middle"
                             className="fill-rose-950 text-[11px] font-bold tabular-nums"
                           >
-                            {dep.litrosActuales > 0 ? `${dep.litrosActuales}L` : '0L'} / {dep.capacidadLitros}L
+                            {litrosActuales > 0 ? `${litrosActuales}L` : '0L'} / {capacidadLitros}L
                           </text>
                         </g>
                       ) : (
                         /* CIRCULAR / AMPHORA VESSEL */
                         <g>
-                          <defs>
-                            <clipPath id={clipId}>
-                              <circle cx="0" cy="0" r={r} />
-                            </clipPath>
-                          </defs>
-
                           {/* Base empty circle */}
                           <circle cx="0" cy="0" r={r} fill="#fafaf9" />
 

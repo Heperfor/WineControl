@@ -19,6 +19,7 @@ import {
 import { useWinery } from '../context/WineryContext';
 import {
   DesgloseVariedadKg,
+  EntradaDestinoAllocation,
   EntradaUva,
   TIPOS_RECIPIENTE_BODEGA,
   TIPOS_VINO,
@@ -54,6 +55,7 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     entradasUva,
     appccLimpieza,
     addEntradaUva,
+    addEntradasUvaBatch,
     updateEntradaUva,
     deleteEntradaUva,
   } = useWinery();
@@ -96,6 +98,7 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     tipoVino: TipoVino;
     anada: number;
     gradoBaboBaume: number;
+    identificacionVino: string;
   }>({
     fecha: getLocalIsoDate(),
     parcelaId: '',
@@ -108,7 +111,18 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     tipoVino: 'Blanco',
     anada: new Date().getFullYear(),
     gradoBaboBaume: 12.5,
+    identificacionVino: '',
   });
+
+  // Multi-tank destination allocations (used when creating a new grape intake)
+  const [allocations, setAllocations] = useState<
+    Array<{
+      depositoDestinoId: string;
+      litrosMosto: number;
+      tipoRecipiente: TipoRecipiente;
+      identificacionVino: string;
+    }>
+  >([]);
 
   // Calculate real yield percentage
   const rendimientoCalculado =
@@ -149,6 +163,8 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     }
 
     const totalKg = initialDesglose.reduce((sum, item) => sum + item.kg, 0);
+    const initialLitros = Math.round(totalKg * 0.68);
+    const initialTipoRecipiente = depObj ? depObj.tipoRecipiente : 'Inox cerrado';
     const today = getLocalIsoDate();
 
     setFormData({
@@ -158,18 +174,28 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
       desgloseVariedades: initialDesglose,
       kgTotales: totalKg,
       depositoDestinoId: initialDep,
-      litrosMosto: Math.round(totalKg * 0.68),
-      tipoRecipiente: depObj ? depObj.tipoRecipiente : 'Inox cerrado',
+      litrosMosto: initialLitros,
+      tipoRecipiente: initialTipoRecipiente,
       tipoVino: inferTipoVinoFromVarieties(initialDesglose, chosenParcela?.nombre),
       anada: Number(today.slice(0, 4)),
       gradoBaboBaume: 12.5,
+      identificacionVino: '',
     });
+    setAllocations([
+      {
+        depositoDestinoId: initialDep,
+        litrosMosto: initialLitros,
+        tipoRecipiente: initialTipoRecipiente,
+        identificacionVino: '',
+      },
+    ]);
     setIsModalOpen(true);
   };
 
   const handleOpenEditModal = (entrada: EntradaUva) => {
     setFormError(null);
     setEditingEntrada(entrada);
+    const litros = entrada.litrosMosto || entrada.litrosEstimadosMosto || 0;
     setFormData({
       fecha: entrada.fecha,
       parcelaId: entrada.parcelaId,
@@ -177,14 +203,16 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
       desgloseVariedades: [...entrada.desgloseVariedades],
       kgTotales: entrada.kgTotales,
       depositoDestinoId: entrada.depositoDestinoId,
-      litrosMosto: entrada.litrosMosto || entrada.litrosEstimadosMosto || 0,
+      litrosMosto: litros,
       tipoRecipiente: entrada.tipoRecipiente,
       tipoVino:
         entrada.tipoVino ||
         inferTipoVinoFromVarieties(entrada.desgloseVariedades, entrada.parcelaNombre),
       anada: entrada.anada || Number(entrada.fecha.slice(0, 4)),
       gradoBaboBaume: entrada.gradoBaboBaume ?? 12.5,
+      identificacionVino: entrada.identificacionVino || '',
     });
+    setAllocations([]);
     setIsModalOpen(true);
   };
 
@@ -198,6 +226,7 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     }));
 
     const totalKg = newDesglose.reduce((sum, item) => sum + item.kg, 0);
+    const newLitros = Math.round(totalKg * 0.68);
 
     setFormData({
       ...formData,
@@ -205,9 +234,13 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
       parcelaNombre: selectedParcela.nombre,
       desgloseVariedades: newDesglose,
       kgTotales: totalKg,
-      litrosMosto: Math.round(totalKg * 0.68),
+      litrosMosto: newLitros,
       tipoVino: inferTipoVinoFromVarieties(newDesglose, selectedParcela.nombre),
     });
+
+    if (!editingEntrada && allocations.length === 1) {
+      setAllocations([{ ...allocations[0], litrosMosto: newLitros }]);
+    }
   };
 
   const handleVarietyKgChange = (index: number, kgValue: number) => {
@@ -248,11 +281,99 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
 
   const handleDepositoChange = (depId: string) => {
     const dep = depositos.find((d) => d.id === depId);
+    const nextTipo = dep ? dep.tipoRecipiente : formData.tipoRecipiente;
     setFormData({
       ...formData,
       depositoDestinoId: depId,
-      tipoRecipiente: dep ? dep.tipoRecipiente : formData.tipoRecipiente,
+      tipoRecipiente: nextTipo,
     });
+    if (!editingEntrada && allocations.length <= 1) {
+      setAllocations([
+        {
+          depositoDestinoId: depId,
+          litrosMosto: formData.litrosMosto,
+          tipoRecipiente: nextTipo,
+          identificacionVino: allocations[0]?.identificacionVino || formData.identificacionVino,
+        },
+      ]);
+    }
+  };
+
+  const handleAddAllocation = () => {
+    const usedIds = new Set(allocations.map((a) => a.depositoDestinoId));
+    const sorted = [...depositos].sort((a, b) =>
+      a.codigo.localeCompare(b.codigo, 'es', { numeric: true })
+    );
+    const candidate = sorted.find((d) => !usedIds.has(d.id)) || sorted[0];
+    if (!candidate) return;
+    const next = [
+      ...allocations,
+      {
+        depositoDestinoId: candidate.id,
+        litrosMosto: 0,
+        tipoRecipiente: candidate.tipoRecipiente,
+        identificacionVino: '',
+      },
+    ];
+    setAllocations(next);
+  };
+
+  const handleUpdateAllocation = (
+    idx: number,
+    patch: Partial<{
+      depositoDestinoId: string;
+      litrosMosto: number;
+      tipoRecipiente: TipoRecipiente;
+      identificacionVino: string;
+    }>
+  ) => {
+    const next = allocations.map((item, i) => {
+      if (i !== idx) return item;
+      const updated = { ...item, ...patch };
+      if (patch.depositoDestinoId) {
+        const dep = depositos.find((d) => d.id === patch.depositoDestinoId);
+        if (dep) updated.tipoRecipiente = dep.tipoRecipiente;
+      }
+      return updated;
+    });
+    setAllocations(next);
+    const sumLitros = next.reduce((s, a) => s + (Number(a.litrosMosto) || 0), 0);
+    setFormData((prev) => ({
+      ...prev,
+      depositoDestinoId: next[0]?.depositoDestinoId || prev.depositoDestinoId,
+      tipoRecipiente: next[0]?.tipoRecipiente || prev.tipoRecipiente,
+      litrosMosto: sumLitros,
+    }));
+  };
+
+  const handleRemoveAllocation = (idx: number) => {
+    if (allocations.length <= 1) return;
+    const next = allocations.filter((_, i) => i !== idx);
+    setAllocations(next);
+    const sumLitros = next.reduce((s, a) => s + (Number(a.litrosMosto) || 0), 0);
+    setFormData((prev) => ({
+      ...prev,
+      depositoDestinoId: next[0]?.depositoDestinoId || prev.depositoDestinoId,
+      tipoRecipiente: next[0]?.tipoRecipiente || prev.tipoRecipiente,
+      litrosMosto: sumLitros,
+    }));
+  };
+
+  const handleSplitAllocationsEqually = () => {
+    if (allocations.length <= 1) return;
+    const totalTarget =
+      formData.litrosMosto > 0
+        ? formData.litrosMosto
+        : Math.round(formData.kgTotales * 0.68);
+    if (totalTarget <= 0) return;
+    const base = Math.floor(totalTarget / allocations.length);
+    const rem = totalTarget - base * allocations.length;
+    const next = allocations.map((a, idx) => ({
+      ...a,
+      litrosMosto: base + (idx === 0 ? rem : 0),
+    }));
+    setAllocations(next);
+    setFormData((prev) => ({ ...prev, litrosMosto: totalTarget }));
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -263,27 +384,96 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
     }
 
     setFormError(null);
-    const payload = {
-      ...formData,
-      rendimientoRealPorcentaje: rendimientoCalculado,
-    };
 
     if (editingEntrada) {
+      if (formData.litrosMosto <= 0) {
+        setFormError('Indique los litros de mosto obtenidos.');
+        return;
+      }
+      const payload = {
+        ...formData,
+        identificacionVino: formData.identificacionVino.trim() || undefined,
+        rendimientoRealPorcentaje: rendimientoCalculado,
+      };
       updateEntradaUva(editingEntrada.id, payload);
-    } else {
-      const created = addEntradaUva(payload);
-      const depZona = mapDepositoIdToZonaLd(created.depositoDestinoId);
-      const zonas =
-        created.tipoVino === 'Tinto'
-          ? ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', depZona, 'SUELO']
-          : ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', depZona, 'PRENSA', 'SUELO'];
-      setAppccTriggerBanner({
-        entradaId: created.id,
-        fecha: created.fecha,
-        parcelaNombre: created.parcelaNombre,
-        zonas,
-      });
+      setIsModalOpen(false);
+      return;
     }
+
+    const activeAllocations: EntradaDestinoAllocation[] =
+      allocations.length > 0
+        ? allocations.map((a) => ({
+            depositoDestinoId: a.depositoDestinoId,
+            litrosMosto: Number(a.litrosMosto) || 0,
+            tipoRecipiente: a.tipoRecipiente,
+            identificacionVino: a.identificacionVino.trim() || formData.identificacionVino.trim() || undefined,
+          }))
+        : [
+            {
+              depositoDestinoId: formData.depositoDestinoId,
+              litrosMosto: Number(formData.litrosMosto) || 0,
+              tipoRecipiente: formData.tipoRecipiente,
+              identificacionVino: formData.identificacionVino.trim() || undefined,
+            },
+          ];
+
+    if (activeAllocations.some((a) => !a.depositoDestinoId || a.litrosMosto <= 0)) {
+      setFormError('Todos los depósitos destino deben tener depósito asignado y litros de mosto mayores que 0.');
+      return;
+    }
+
+    const depIdsSet = new Set(activeAllocations.map((a) => a.depositoDestinoId));
+    if (depIdsSet.size !== activeAllocations.length) {
+      setFormError('No repita el mismo depósito destino en la misma entrada; unifique sus litros en una sola fila.');
+      return;
+    }
+
+    const createdList =
+      activeAllocations.length > 1
+        ? addEntradasUvaBatch(
+            {
+              fecha: formData.fecha,
+              parcelaId: formData.parcelaId,
+              parcelaNombre: formData.parcelaNombre,
+              tipoVino: formData.tipoVino,
+              anada: formData.anada,
+              gradoBaboBaume: formData.gradoBaboBaume,
+            },
+            formData.kgTotales,
+            formData.desgloseVariedades,
+            activeAllocations
+          )
+        : [
+            addEntradaUva({
+              fecha: formData.fecha,
+              parcelaId: formData.parcelaId,
+              parcelaNombre: formData.parcelaNombre,
+              desgloseVariedades: formData.desgloseVariedades,
+              kgTotales: formData.kgTotales,
+              depositoDestinoId: activeAllocations[0].depositoDestinoId,
+              litrosMosto: activeAllocations[0].litrosMosto,
+              tipoRecipiente: activeAllocations[0].tipoRecipiente || formData.tipoRecipiente,
+              tipoVino: formData.tipoVino,
+              anada: formData.anada,
+              gradoBaboBaume: formData.gradoBaboBaume,
+              identificacionVino: activeAllocations[0].identificacionVino,
+              rendimientoRealPorcentaje: rendimientoCalculado,
+            }),
+          ];
+
+    const depZonas = Array.from(
+      new Set(createdList.map((c) => mapDepositoIdToZonaLd(c.depositoDestinoId)))
+    );
+    const zonas =
+      formData.tipoVino === 'Tinto'
+        ? ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', ...depZonas, 'SUELO']
+        : ['DESPALILLADORA', 'BOMBAS', 'MANGUERAS', ...depZonas, 'PRENSA', 'SUELO'];
+    setAppccTriggerBanner({
+      entradaId: createdList.map((c) => c.id).join(', '),
+      fecha: formData.fecha,
+      parcelaNombre: formData.parcelaNombre,
+      zonas,
+    });
     setIsModalOpen(false);
   };
 
@@ -302,11 +492,13 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
 
   // Filtered entradas
   const filteredEntradas = entradasUva.filter((e) => {
+    const q = searchTerm.toLowerCase();
     const matchesSearch =
-      e.id.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      e.parcelaNombre.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      e.depositoDestinoId.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      e.desgloseVariedades.some((v) => v.variedad.toLowerCase().includes(searchTerm.toLowerCase()));
+      e.id.toLowerCase().includes(q) ||
+      e.parcelaNombre.toLowerCase().includes(q) ||
+      e.depositoDestinoId.toLowerCase().includes(q) ||
+      (e.identificacionVino || '').toLowerCase().includes(q) ||
+      e.desgloseVariedades.some((v) => v.variedad.toLowerCase().includes(q));
 
     const matchesParcela = !selectedParcelaFilter || e.parcelaId === selectedParcelaFilter;
 
@@ -850,16 +1042,27 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block font-medium text-stone-700 mb-1">
-                    Litros de Mosto Obtenidos (Entrada a mano) *
+                    {!editingEntrada && allocations.length > 1
+                      ? 'Litros de Mosto Totales (Suma de depósitos) *'
+                      : 'Litros de Mosto Obtenidos (Entrada a mano) *'}
                   </label>
                   <div className="relative">
                     <input
                       type="number"
                       required
+                      readOnly={!editingEntrada && allocations.length > 1}
                       value={formData.litrosMosto || ''}
-                      onChange={(e) => setFormData({ ...formData, litrosMosto: Number(e.target.value) })}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setFormData({ ...formData, litrosMosto: val });
+                        if (!editingEntrada && allocations.length === 1) {
+                          setAllocations([{ ...allocations[0], litrosMosto: val }]);
+                        }
+                      }}
                       placeholder="Ej. 1950"
-                      className="w-full px-3 py-2 border border-stone-300 rounded-xl pr-8 font-bold text-emerald-800 text-base"
+                      className={`w-full px-3 py-2 border border-stone-300 rounded-xl pr-8 font-bold text-emerald-800 text-base ${
+                        !editingEntrada && allocations.length > 1 ? 'bg-stone-100 cursor-default' : ''
+                      }`}
                     />
                     <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400 font-semibold">L</span>
                   </div>
@@ -881,41 +1084,198 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
                 </div>
               </div>
 
-              {/* Depósito Destino y Tipo de Recipiente */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block font-medium text-stone-700 mb-1">Depósito Destino Nº *</label>
-                  <select
-                    required
-                    value={formData.depositoDestinoId}
-                    onChange={(e) => handleDepositoChange(e.target.value)}
-                    className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white font-medium text-stone-800"
-                  >
-                    {[...depositos]
-                      .sort((a, b) => a.codigo.localeCompare(b.codigo, 'es', { numeric: true }))
-                      .map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.codigo} - {d.nombre} ({d.litrosActuales}/{d.capacidadLitros}L)
-                        </option>
-                      ))}
-                  </select>
-                </div>
+              {/* Depósito(s) Destino y Tipo de Recipiente */}
+              {editingEntrada || allocations.length <= 1 ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-stone-700">
+                      Destino en Bodega
+                    </span>
+                    {!editingEntrada && (
+                      <button
+                        type="button"
+                        onClick={handleAddAllocation}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded-lg cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Repartir en varios depósitos</span>
+                      </button>
+                    )}
+                  </div>
 
-                <div>
-                  <label className="block font-medium text-stone-700 mb-1">Tipo de Recipiente *</label>
-                  <select
-                    value={formData.tipoRecipiente}
-                    onChange={(e) => setFormData({ ...formData, tipoRecipiente: e.target.value as TipoRecipiente })}
-                    className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
-                  >
-                    {TIPOS_RECIPIENTE.map((tr) => (
-                      <option key={tr} value={tr}>
-                        {tr}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">Depósito Destino Nº *</label>
+                      <select
+                        required
+                        value={formData.depositoDestinoId}
+                        onChange={(e) => handleDepositoChange(e.target.value)}
+                        className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white font-medium text-stone-800"
+                      >
+                        {[...depositos]
+                          .sort((a, b) => a.codigo.localeCompare(b.codigo, 'es', { numeric: true }))
+                          .map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.codigo} - {d.nombre} ({d.litrosActuales}/{d.capacidadLitros}L)
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">Tipo de Recipiente *</label>
+                      <select
+                        value={formData.tipoRecipiente}
+                        onChange={(e) => {
+                          const nextTr = e.target.value as TipoRecipiente;
+                          setFormData({ ...formData, tipoRecipiente: nextTr });
+                          if (!editingEntrada && allocations.length === 1) {
+                            setAllocations([{ ...allocations[0], tipoRecipiente: nextTr }]);
+                          }
+                        }}
+                        className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
+                      >
+                        {TIPOS_RECIPIENTE.map((tr) => (
+                          <option key={tr} value={tr}>
+                            {tr}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">ID Vino (opcional)</label>
+                      <input
+                        type="text"
+                        placeholder="Ej. Xouba 2026"
+                        value={formData.identificacionVino}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setFormData({ ...formData, identificacionVino: val });
+                          if (!editingEntrada && allocations.length === 1) {
+                            setAllocations([{ ...allocations[0], identificacionVino: val }]);
+                          }
+                        }}
+                        className="w-full px-3 py-2 border border-stone-300 rounded-xl font-medium"
+                      />
+                    </div>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="p-4 bg-indigo-50/70 rounded-xl border border-indigo-200 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-semibold text-indigo-950 text-sm">
+                        Reparto en Múltiples Depósitos ({allocations.length})
+                      </h4>
+                      <p className="text-[11px] text-indigo-700">
+                        Los kg por variedad se repartirán de forma proporcional a los litros de cada depósito.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSplitAllocationsEqually}
+                        className="text-[11px] font-semibold text-indigo-800 bg-white hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded-lg cursor-pointer"
+                      >
+                        Reparto equitativo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddAllocation}
+                        className="flex items-center gap-1 text-[11px] font-semibold text-white bg-indigo-800 hover:bg-indigo-900 px-2.5 py-1 rounded-lg cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Añadir depósito</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {allocations.map((alloc, idx) => (
+                      <div
+                        key={idx}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-xl border border-indigo-100"
+                      >
+                        <div className="sm:col-span-4">
+                          <select
+                            value={alloc.depositoDestinoId}
+                            onChange={(e) =>
+                              handleUpdateAllocation(idx, { depositoDestinoId: e.target.value })
+                            }
+                            aria-label={`Depósito destino ${idx + 1}`}
+                            className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-semibold"
+                          >
+                            {[...depositos]
+                              .sort((a, b) => a.codigo.localeCompare(b.codigo, 'es', { numeric: true }))
+                              .map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  Nº {d.codigo} ({d.litrosActuales}/{d.capacidadLitros}L)
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+
+                        <div className="sm:col-span-3 flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={1}
+                            required
+                            value={alloc.litrosMosto || ''}
+                            onChange={(e) =>
+                              handleUpdateAllocation(idx, { litrosMosto: Number(e.target.value) })
+                            }
+                            placeholder="Litros"
+                            className="w-full px-2 py-1.5 text-xs border border-stone-300 rounded-lg text-right font-bold text-emerald-800 tabular-nums"
+                          />
+                          <span className="text-xs text-stone-500 font-semibold">L</span>
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <select
+                            value={alloc.tipoRecipiente}
+                            onChange={(e) =>
+                              handleUpdateAllocation(idx, {
+                                tipoRecipiente: e.target.value as TipoRecipiente,
+                              })
+                            }
+                            className="w-full px-2 py-1.5 text-xs border border-stone-300 rounded-lg bg-white"
+                          >
+                            {TIPOS_RECIPIENTE.map((tr) => (
+                              <option key={tr} value={tr}>
+                                {tr}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <input
+                            type="text"
+                            placeholder="ID Vino"
+                            value={alloc.identificacionVino}
+                            onChange={(e) =>
+                              handleUpdateAllocation(idx, { identificacionVino: e.target.value })
+                            }
+                            className="w-full px-2 py-1.5 text-xs border border-stone-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-1 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAllocation(idx)}
+                            className="p-1.5 text-stone-400 hover:text-rose-600 cursor-pointer"
+                            title="Quitar depósito"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
@@ -974,14 +1334,18 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
                     <div className="text-emerald-800">
                       {formData.tipoVino === 'Tinto' ? (
                         <>
-                          <strong>Elaboración (Dep. {formData.depositoDestinoId}):</strong>{' '}
+                          <strong>
+                            Elaboración ({allocations.length > 1 ? `${allocations.length} depósitos` : `Dep. ${formData.depositoDestinoId}`}):
+                          </strong>{' '}
                           {Math.round(formData.kgTotales * 0.96 * 100) / 100} kg de pasta · origen{' '}
                           <strong>Despalillado</strong> (-4% raspón:{' '}
                           {Math.round(formData.kgTotales * 0.04 * 100) / 100} kg).
                         </>
                       ) : (
                         <>
-                          <strong>Elaboración (Dep. {formData.depositoDestinoId}):</strong>{' '}
+                          <strong>
+                            Elaboración ({allocations.length > 1 ? `${allocations.length} depósitos` : `Dep. ${formData.depositoDestinoId}`}):
+                          </strong>{' '}
                           {formData.litrosMosto} L de mosto · procedencia <strong>Prensa</strong>.
                         </>
                       )}
@@ -989,7 +1353,16 @@ export const EntradasUvaView: React.FC<EntradasUvaViewProps> = ({
                     <div className="text-emerald-800">
                       <strong>APPCC:</strong> L+D (<strong>Despalilladora</strong>,{' '}
                       <strong>Bombas</strong>, <strong>Mangueras</strong>,{' '}
-                      <strong>{mapDepositoIdToZonaLd(formData.depositoDestinoId)}</strong>
+                      <strong>
+                        {Array.from(
+                          new Set(
+                            (allocations.length > 0
+                              ? allocations.map((a) => a.depositoDestinoId)
+                              : [formData.depositoDestinoId]
+                            ).map((id) => mapDepositoIdToZonaLd(id))
+                          )
+                        ).join(', ')}
+                      </strong>
                       {formData.tipoVino !== 'Tinto' ? ', Prensa' : ''} y Suelo) y subproductos:{' '}
                       <strong>Raspón de despalillado (4%)</strong>
                       {formData.tipoVino !== 'Tinto' ? (

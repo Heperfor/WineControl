@@ -36,6 +36,7 @@ import {
   inferTipoVinoFromMarca,
   inferTipoVinoFromVarieties,
   resolveEmbotelladoTipoVino,
+  resolveEmbotelladoWineId,
 } from '../utils/wineType';
 import { getLocalIsoDate } from '../utils/dateUtils';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
@@ -71,6 +72,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedMarcaFilter, setSelectedMarcaFilter] = useState('');
+  const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(initialOpenModal);
@@ -110,6 +112,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
     colorLacre?: TipoLacre;
     tipoEtiqueta: TipoEtiqueta;
     tipoCaja: TipoCaja;
+    identificacionVino: string;
     observaciones: string;
   }>({
     fecha: getLocalIsoDate(),
@@ -127,6 +130,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
     colorLacre: 'Rojo Burdeos',
     tipoEtiqueta: 'xouba',
     tipoCaja: '6 botellas',
+    identificacionVino: '',
     observaciones: '',
   });
 
@@ -163,6 +167,29 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
     const ent = entradasUva.find((e) => e.depositoDestinoId === depId && e.gradoBaboBaume !== undefined);
     if (ent?.gradoBaboBaume !== undefined) return ent.gradoBaboBaume;
     return 12.8;
+  };
+
+  const inferWineIdForTank = (depId: string): string => {
+    const dep = depositos.find((d) => d.id === depId);
+    if (dep?.vinoNombre?.trim()) return dep.vinoNombre.trim();
+    const sortedElabs = [...elaboraciones]
+      .filter(
+        (e) =>
+          (e.depositoDestinoId === depId || e.depositoOrigenId === depId) &&
+          Boolean(e.identificacionVino?.trim())
+      )
+      .sort(
+        (a, b) =>
+          (b.fecha || '').localeCompare(a.fecha || '') ||
+          (b.fechaRegistro || '').localeCompare(a.fechaRegistro || '')
+      );
+    if (sortedElabs[0]?.identificacionVino?.trim()) {
+      return sortedElabs[0].identificacionVino.trim();
+    }
+    const ent = entradasUva.find(
+      (e) => e.depositoDestinoId === depId && Boolean(e.identificacionVino?.trim())
+    );
+    return ent?.identificacionVino?.trim() || '';
   };
 
   // Automatic calculation of 0.75L bottles
@@ -214,6 +241,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
       colorLacre: 'Rojo Burdeos',
       tipoEtiqueta: tagKey,
       tipoCaja: '6 botellas',
+      identificacionVino: inferWineIdForTank(defaultDepId),
       observaciones: 'Llenado y tapado con atmósfera inerte.',
     });
     setIsModalOpen(true);
@@ -238,6 +266,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
       colorLacre: emb.insumos.colorLacre,
       tipoEtiqueta: emb.insumos.tipoEtiqueta,
       tipoCaja: emb.insumos.tipoCaja,
+      identificacionVino: resolveEmbotelladoWineId(emb, { elaboraciones, depositos }),
       observaciones: emb.observaciones || '',
     });
     setIsModalOpen(true);
@@ -274,6 +303,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
         etiquetado: formData.etiquetado,
         lote: formData.lote,
         graduacionAlcoholicaVol: formData.graduacionAlcoholicaVol,
+        identificacionVino: formData.identificacionVino.trim() || undefined,
         observaciones: formData.observaciones,
         insumos: {
           tipoCorcho: formData.tipoCorcho,
@@ -296,6 +326,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
         etiquetado: formData.etiquetado,
         lote: formData.lote,
         graduacionAlcoholicaVol: formData.graduacionAlcoholicaVol,
+        identificacionVino: formData.identificacionVino.trim() || undefined,
         observaciones: formData.observaciones,
         insumos: {
           tipoCorcho: formData.tipoCorcho,
@@ -344,11 +375,14 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
 
   // Filtered embotellados
   const filteredEmbotellados = embotellados.filter((emb) => {
+    const q = searchTerm.toLowerCase();
+    const wineId = resolveEmbotelladoWineId(emb, { elaboraciones, depositos });
     const matchesSearch =
-      emb.lote.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emb.marca.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emb.depositoProcedenciaId.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (emb.observaciones && emb.observaciones.toLowerCase().includes(searchTerm.toLowerCase()));
+      emb.lote.toLowerCase().includes(q) ||
+      emb.marca.toLowerCase().includes(q) ||
+      emb.depositoProcedenciaId.toLowerCase().includes(q) ||
+      wineId.toLowerCase().includes(q) ||
+      (emb.observaciones && emb.observaciones.toLowerCase().includes(q));
 
     const matchesMarca = !selectedMarcaFilter || emb.marca === selectedMarcaFilter;
 
@@ -383,14 +417,14 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
           <Search className="w-4 h-4 text-stone-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
-            placeholder="Buscar por lote, marca, depósito..."
+            placeholder="Buscar por lote, ID vino, marca, depósito..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full pl-10 pr-4 py-2 text-sm border border-stone-300 rounded-xl focus:ring-2 focus:ring-rose-800/20"
           />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedMarcaFilter}
             onChange={(e) => setSelectedMarcaFilter(e.target.value)}
@@ -410,6 +444,28 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
                 </option>
               ))}
           </select>
+
+          <div className="inline-flex rounded-xl border border-stone-300 bg-stone-50 p-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setViewMode('cards')}
+              className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                viewMode === 'cards' ? 'bg-white text-stone-900 shadow-2xs' : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              Tarjetas
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                viewMode === 'table' ? 'bg-white text-stone-900 shadow-2xs' : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              Tabla
+            </button>
+          </div>
+
           <span className="text-xs text-stone-500 whitespace-nowrap">
             {filteredEmbotellados.length} lotes
           </span>
@@ -421,19 +477,110 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
         <span className="font-semibold text-stone-700">Visualización por tipo de vino:</span>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-900 border border-emerald-300 font-semibold">
           <span className="w-2 h-2 rounded-full bg-emerald-500" />
-          Blanco (verde pastel)
+          Blanco
         </span>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-pink-100 text-pink-900 border border-pink-300 font-semibold">
           <span className="w-2 h-2 rounded-full bg-pink-500" />
-          Rosado (rosa pastel)
+          Rosado
         </span>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-100 text-red-900 border border-red-300 font-semibold">
           <span className="w-2 h-2 rounded-full bg-red-500" />
-          Tinto (rojo pastel)
+          Tinto
         </span>
       </div>
 
+      {viewMode === 'table' && (
+        <div className="bg-white rounded-2xl border border-stone-200 shadow-xs overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="bg-stone-50 border-b border-stone-200 text-stone-600 text-[11px] font-semibold uppercase tracking-wider">
+                  <th className="py-3.5 px-4">Fecha</th>
+                  <th className="py-3.5 px-4">Lote</th>
+                  <th className="py-3.5 px-4">ID</th>
+                  <th className="py-3.5 px-4">Marca / Tipo</th>
+                  <th className="py-3.5 px-4">Dep. Orig.</th>
+                  <th className="py-3.5 px-4 text-right">Litros</th>
+                  <th className="py-3.5 px-4 text-right">Botellas / Disp.</th>
+                  <th className="py-3.5 px-4 text-right">Acciones</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100 text-stone-700">
+                {filteredEmbotellados.map((emb) => {
+                  const tipoVino = resolveEmbotelladoTipoVino(emb, { entradasUva, elaboraciones, depositos });
+                  const theme = TIPO_VINO_THEME[tipoVino];
+                  const wineId = resolveEmbotelladoWineId(emb, { elaboraciones, depositos });
+                  return (
+                    <tr key={emb.id} className="hover:bg-stone-50/70 transition-colors">
+                      <td className="py-3 px-4 font-semibold text-stone-900 whitespace-nowrap">{emb.fecha}</td>
+                      <td className="py-3 px-4 font-mono font-bold text-xs text-stone-900 whitespace-nowrap">
+                        {emb.lote}
+                      </td>
+                      <td className="py-3 px-4">
+                        {wineId ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200 font-mono text-xs font-bold">
+                            {wineId}
+                          </span>
+                        ) : (
+                          <span className="text-stone-400 text-xs">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2">
+                          <span className="font-serif-wine font-bold text-stone-900">{emb.marca}</span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${theme.badge}`}>
+                            {tipoVino}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-semibold text-stone-800 whitespace-nowrap">
+                        Dep. {emb.depositoProcedenciaId}
+                      </td>
+                      <td className="py-3 px-4 text-right font-bold text-stone-900 tabular-nums whitespace-nowrap">
+                        {emb.cantidadLitros.toLocaleString('es-ES')} L
+                      </td>
+                      <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
+                        <span className="font-bold text-rose-900">{emb.cantidadBotellas075.toLocaleString('es-ES')}</span>
+                        <span className="text-xs text-emerald-700 ml-1.5">
+                          ({emb.botellasDisponibles.toLocaleString('es-ES')} disp.)
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            onClick={() => handleExportAuditDossier(emb.lote)}
+                            className="p-1.5 text-stone-500 hover:text-rose-900 hover:bg-stone-100 rounded-lg cursor-pointer"
+                            title="Descargar PDF de Trazabilidad"
+                          >
+                            <Download className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => handleOpenEditModal(emb)}
+                            className="p-1.5 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg cursor-pointer"
+                            title="Modificar embotellado"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteClick(emb)}
+                            className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                            title="Eliminar embotellado"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Embotellados Cards Grid */}
+      {viewMode === 'cards' && (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         {filteredEmbotellados.map((emb) => {
           const salidasLote = salidas
@@ -443,6 +590,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
           const pctVendido = emb.cantidadBotellas075 > 0 ? Math.round((salidasLote / emb.cantidadBotellas075) * 100) : 0;
           const tipoVino = resolveEmbotelladoTipoVino(emb, { entradasUva, elaboraciones, depositos });
           const theme = TIPO_VINO_THEME[tipoVino];
+          const wineId = resolveEmbotelladoWineId(emb, { elaboraciones, depositos });
 
           return (
             <div
@@ -465,8 +613,16 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
                         {tipoVino}
                       </span>
                     </div>
-                    <div className="inline-block mt-1 font-mono font-bold text-xs bg-white/85 text-stone-800 px-2 py-0.5 rounded border border-stone-200">
-                      {emb.lote}
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                      <div className="inline-block font-mono font-bold text-xs bg-white/85 text-stone-800 px-2 py-0.5 rounded border border-stone-200">
+                        {emb.lote}
+                      </div>
+                      {wineId && (
+                        <div className="inline-flex items-center gap-1 font-mono font-bold text-[11px] bg-amber-50 text-amber-900 px-2 py-0.5 rounded border border-amber-200">
+                          <Tag className="w-3 h-3 text-amber-700" />
+                          <span>ID: {wineId}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -600,6 +756,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
           );
         })}
       </div>
+      )}
 
       {/* Add / Edit Embotellado Modal */}
       {isModalOpen && (
@@ -654,8 +811,8 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
                 </div>
               </div>
 
-              {/* Depósito procedencia & Litros */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {/* Depósito procedencia, ID & Litros */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block font-medium text-stone-700 mb-1">Depósito de Procedencia *</label>
                   <select
@@ -669,6 +826,7 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
                         tipoVino: inferTipoVinoForTank(depId, formData.marca),
                         anada: inferAnadaForTank(depId, formData.anada),
                         graduacionAlcoholicaVol: inferGradoForTank(depId),
+                        identificacionVino: inferWineIdForTank(depId) || formData.identificacionVino,
                       });
                     }}
                     className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white font-medium"
@@ -681,6 +839,17 @@ export const EmbotelladosView: React.FC<EmbotelladosViewProps> = ({
                         </option>
                       ))}
                   </select>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-stone-700 mb-1">ID Vino (Trazabilidad)</label>
+                  <input
+                    type="text"
+                    placeholder="Ej. Xouba 2025 B1"
+                    value={formData.identificacionVino}
+                    onChange={(e) => setFormData({ ...formData, identificacionVino: e.target.value })}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-xl font-mono text-xs font-bold text-stone-800"
+                  />
                 </div>
 
                 <div>
