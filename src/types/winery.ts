@@ -164,6 +164,11 @@ export interface ElaboracionDestinoItem {
   identificacionVino?: string;
 }
 
+export interface MezclaComponenteItem {
+  depositoId: string;
+  litros: number;
+}
+
 export interface ElaboracionRegistro {
   id: string;
   fecha: string;
@@ -175,7 +180,10 @@ export interface ElaboracionRegistro {
   tipoVino: TipoVino;
   anada?: number;
   gradoAlcoholico?: number;
-  cantidadSulfitado?: string; // ej: "35 g/hL" o "40 g metabisulfito"
+  mermaLitros?: number;
+  cantidadSulfitado?: string; // ej: "0.5 ml/L"
+  sulfitadoConcentracion?: string; // ej: "15%", "180 g/L"
+  mezclaComponentes?: MezclaComponenteItem[];
   detalleCorreccion?: string; // ej: "Ácido tartárico 1.2 g/L"
   porcentajesVariedades: Array<{ variedad: string; porcentaje: number }>;
   temperaturaC?: number;
