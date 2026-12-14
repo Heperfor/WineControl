@@ -115,7 +115,7 @@ export const initialDepositos: Deposito[] = [
   {
     id: '4F',
     codigo: '4F',
-    nombre: 'Depósito 4F (Fermentador)',
+    nombre: 'Depósito 4F',
     tipoRecipiente: 'Inox cerrado',
     capacidadLitros: 2550,
     litrosActuales: 0,
@@ -129,7 +129,7 @@ export const initialDepositos: Deposito[] = [
   {
     id: '5F',
     codigo: '5F',
-    nombre: 'Depósito 5F (Fermentador)',
+    nombre: 'Depósito 5F',
     tipoRecipiente: 'Inox cerrado',
     capacidadLitros: 1600,
     litrosActuales: 0,
