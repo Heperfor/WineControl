@@ -4,6 +4,7 @@ import {
   EmbotelladoRegistro,
   EntradaUva,
   MarcaVino,
+  MezclaComponenteItem,
   TipoEtiqueta,
   TipoVino,
 } from '../types/winery';
@@ -196,6 +197,111 @@ export const embedWineIdInObs = (
   const cleanId = (wineId || '').replace(/[\[\]]/g, '').trim();
   if (!cleanId) return cleanObs || undefined;
   return cleanObs ? `[ID: ${cleanId}] ${cleanObs}` : `[ID: ${cleanId}]`;
+};
+
+const MERMA_TAG_REGEX = /\[MERMA:\s*([^\]]+)\]\s*/gi;
+const CONC_TAG_REGEX = /\[CONC:\s*([^\]]+)\]\s*/gi;
+const MEZCLA_TAG_REGEX = /\[MEZCLA:\s*([^\]]+)\]\s*/gi;
+
+export const extractElaboracionMetaFromObs = (
+  obs?: string
+): {
+  wineId?: string;
+  mermaLitros?: number;
+  sulfitadoConcentracion?: string;
+  mezclaComponentes?: MezclaComponenteItem[];
+  cleanObs: string;
+} => {
+  if (!obs) return { cleanObs: '' };
+  const { wineId, cleanObs: afterWineId } = extractWineIdFromObs(obs);
+  let mermaLitros: number | undefined;
+  let sulfitadoConcentracion: string | undefined;
+  let mezclaComponentes: MezclaComponenteItem[] | undefined;
+
+  const cleanObs = afterWineId
+    .replace(MERMA_TAG_REGEX, (_m, captured) => {
+      if (mermaLitros === undefined && typeof captured === 'string') {
+        const val = Number(captured.trim().replace(',', '.'));
+        if (Number.isFinite(val) && val > 0) mermaLitros = val;
+      }
+      return '';
+    })
+    .replace(CONC_TAG_REGEX, (_m, captured) => {
+      if (!sulfitadoConcentracion && typeof captured === 'string') {
+        const trimmed = captured.trim();
+        if (trimmed) sulfitadoConcentracion = trimmed;
+      }
+      return '';
+    })
+    .replace(MEZCLA_TAG_REGEX, (_m, captured) => {
+      if (!mezclaComponentes && typeof captured === 'string') {
+        const parsed = captured
+          .split('|')
+          .map((part) => {
+            const sepIdx = part.lastIndexOf(':');
+            if (sepIdx <= 0) return null;
+            const rawId = part.slice(0, sepIdx).trim();
+            const rawLitros = Number(part.slice(sepIdx + 1).trim().replace(',', '.'));
+            if (!rawId || !Number.isFinite(rawLitros) || rawLitros <= 0) return null;
+            let depositoId = rawId;
+            try {
+              depositoId = decodeURIComponent(rawId);
+            } catch {
+              depositoId = rawId;
+            }
+            return { depositoId, litros: rawLitros };
+          })
+          .filter((item): item is MezclaComponenteItem => item !== null);
+        if (parsed.length > 0) mezclaComponentes = parsed;
+      }
+      return '';
+    })
+    .trim();
+
+  return {
+    wineId,
+    mermaLitros,
+    sulfitadoConcentracion,
+    mezclaComponentes,
+    cleanObs,
+  };
+};
+
+export const embedElaboracionMetaInObs = (
+  obs?: string,
+  meta?: {
+    wineId?: string;
+    mermaLitros?: number;
+    sulfitadoConcentracion?: string;
+    mezclaComponentes?: MezclaComponenteItem[];
+  }
+): string | undefined => {
+  const { cleanObs } = extractElaboracionMetaFromObs(obs);
+  const tags: string[] = [];
+
+  const cleanId = (meta?.wineId || '').replace(/[\[\]]/g, '').trim();
+  if (cleanId) tags.push(`[ID: ${cleanId}]`);
+
+  const merma = Number(meta?.mermaLitros);
+  if (Number.isFinite(merma) && merma > 0) {
+    tags.push(`[MERMA: ${merma}]`);
+  }
+
+  const conc = (meta?.sulfitadoConcentracion || '').replace(/[\[\]]/g, '').trim();
+  if (conc) tags.push(`[CONC: ${conc}]`);
+
+  const mezcla = (meta?.mezclaComponentes || []).filter(
+    (c) => c.depositoId && Number(c.litros) > 0
+  );
+  if (mezcla.length > 0) {
+    const encoded = mezcla
+      .map((c) => `${encodeURIComponent(c.depositoId)}:${Number(c.litros)}`)
+      .join('|');
+    tags.push(`[MEZCLA: ${encoded}]`);
+  }
+
+  const combined = [...tags, cleanObs].filter(Boolean).join(' ').trim();
+  return combined || undefined;
 };
 
 export const resolveElaboracionWineId = (

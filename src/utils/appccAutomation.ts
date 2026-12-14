@@ -339,6 +339,7 @@ export const buildLimpiezaForElaboracion = (
     esDescubePrensado ||
     elab.destinoTipo === 'deposito' ||
     elab.destinoTipo === 'merma_limpieza' ||
+    (Number(elab.mermaLitros) || 0) > 0 ||
     op.includes('Trasiego') ||
     op.includes('Desfangado') ||
     op.includes('Filtración') ||

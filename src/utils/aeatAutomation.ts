@@ -88,7 +88,11 @@ export const syncMateriasPrimasWithEntradas = (
 };
 
 export const shouldElaboracionBeInAeat = (el: ElaboracionRegistro): boolean => {
-  return el.destinoTipo === 'merma_limpieza' || el.destinoTipo === 'deposito';
+  return (
+    el.destinoTipo === 'merma_limpieza' ||
+    el.destinoTipo === 'deposito' ||
+    (Number(el.mermaLitros) || 0) > 0
+  );
 };
 
 const inferRowTipoColor = (
@@ -268,7 +272,13 @@ export const buildAeatProductoFromElaboracion = (
   const vars = el.porcentajesVariedades.map((v) => v.variedad).join(', ');
   const anada = el.anada || depOrigen?.anoCosecha || Number(el.fecha.slice(0, 4));
   const grad = el.gradoAlcoholico ?? 12.5;
-  const isMerma = el.destinoTipo === 'merma_limpieza';
+  const mermaL = Number(el.mermaLitros) || 0;
+  const isMerma = el.destinoTipo === 'merma_limpieza' || mermaL > 0;
+  const cantidad = isMerma
+    ? mermaL > 0
+      ? mermaL
+      : el.cantidadLitros
+    : el.cantidadLitros;
 
   return {
     id: `AEAT-PE-${el.id}`,
@@ -282,12 +292,14 @@ export const buildAeatProductoFromElaboracion = (
     codigoNc: '220429',
     denominacionProducto: `Vino ${tipo} (${depOrigen?.vinoNombre || `Dep. ${el.depositoOrigenId}`}) · Añada ${anada}`,
     referenciaInterna: isMerma
-      ? `Dep. ${el.depositoOrigenId} (Merma)`
+      ? el.destinoTipo === 'deposito' && el.depositoDestinoId
+        ? `Dep. ${el.depositoOrigenId} -> ${el.depositoDestinoId} (Merma: ${cantidad} L)`
+        : `Dep. ${el.depositoOrigenId} (Merma: ${cantidad} L)`
       : `Dep. ${el.depositoOrigenId} -> ${el.depositoDestinoId || el.depositoOrigenId}`,
     variedad: vars,
-    cantidadProducto: el.cantidadLitros,
+    cantidadProducto: cantidad,
     gradoAlcoholico: grad,
-    alcoholPuro: round2((el.cantidadLitros * grad) / 100),
+    alcoholPuro: round2((cantidad * grad) / 100),
     tipoJustificante: 'Parte Bodega',
     numeroJustificante: el.id,
     tipoEnvase: depOrigen?.tipoRecipiente || 'Depósito',
@@ -295,7 +307,7 @@ export const buildAeatProductoFromElaboracion = (
     numeroEnvases: 1,
     origenDestinoNif: config.cifNif || '',
     origenDestinoRazonSocial: isMerma
-      ? 'Merma / Limpieza interna'
+      ? `Merma en ${el.operacionRealizada}`
       : `Trasiego a Dep. ${el.depositoDestinoId || el.depositoOrigenId}`,
     origenDestinoCae: '',
     origenMovimientoId: el.id,

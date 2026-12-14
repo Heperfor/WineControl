@@ -40,7 +40,12 @@ import {
   initialMedioRuralL3SumaAnterior,
 } from '../data/initialData';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
-import { embedWineIdInObs, extractWineIdFromObs } from './wineType';
+import {
+  embedElaboracionMetaInObs,
+  embedWineIdInObs,
+  extractElaboracionMetaFromObs,
+  extractWineIdFromObs,
+} from './wineType';
 
 export const SYNC_TABLES = [
   'bodega_config',
@@ -293,7 +298,13 @@ const toElaboracionRow = (el: ElaboracionRegistro) => ({
   temperatura_c: el.temperaturaC ?? null,
   densidad: el.densidad ?? null,
   sulfuroso_libre: el.sulfurosoLibre ?? null,
-  observaciones: embedWineIdInObs(el.observaciones, el.identificacionVino) ?? null,
+  observaciones:
+    embedElaboracionMetaInObs(el.observaciones, {
+      wineId: el.identificacionVino,
+      mermaLitros: el.mermaLitros,
+      sulfitadoConcentracion: el.sulfitadoConcentracion,
+      mezclaComponentes: el.mezclaComponentes,
+    }) ?? null,
   fecha_registro: el.fechaRegistro || new Date().toISOString(),
 });
 
@@ -812,7 +823,13 @@ const fromEntradaUvaRow = (r: any): EntradaUva => ({
 });
 
 const fromElaboracionRow = (r: any): ElaboracionRegistro => {
-  const { wineId, cleanObs } = extractWineIdFromObs(toOptStr(r.observaciones));
+  const {
+    wineId,
+    mermaLitros,
+    sulfitadoConcentracion,
+    mezclaComponentes,
+    cleanObs,
+  } = extractElaboracionMetaFromObs(toOptStr(r.observaciones));
   return {
     id: toStr(r.id),
     fecha: toStr(r.fecha),
@@ -824,7 +841,10 @@ const fromElaboracionRow = (r: any): ElaboracionRegistro => {
     tipoVino: r.tipo_vino,
     anada: toOptNum(r.anada),
     gradoAlcoholico: toOptNum(r.grado_alcoholico),
+    mermaLitros,
     cantidadSulfitado: toOptStr(r.cantidad_sulfitado),
+    sulfitadoConcentracion,
+    mezclaComponentes,
     detalleCorreccion: toOptStr(r.detalle_correccion),
     porcentajesVariedades: Array.isArray(r.porcentajes_variedades) ? r.porcentajes_variedades : [],
     temperaturaC: toOptNum(r.temperatura_c),

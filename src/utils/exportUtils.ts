@@ -56,11 +56,19 @@ export const exportWineryRegistryToExcel = (data: ExportContextData, filename?: 
   // Sheet 2: Elaboraciones y Operaciones
   const elabRows = data.elaboraciones.map((el, index) => {
     const varStr = el.porcentajesVariedades.map((v) => `${v.variedad} (${v.porcentaje}%)`).join(', ');
-    const detalleExtra = el.operacionRealizada === 'Sulfitado'
-      ? el.cantidadSulfitado || ''
+    const baseDetalle = el.operacionRealizada === 'Sulfitado'
+      ? `${el.cantidadSulfitado || ''}${el.sulfitadoConcentracion ? ` (Conc. ${el.sulfitadoConcentracion})` : ''}`
       : el.operacionRealizada === 'Correcciones'
       ? el.detalleCorreccion || ''
+      : el.mezclaComponentes && el.mezclaComponentes.length > 0
+      ? `Mezcla: ${el.mezclaComponentes.map((c) => `Dep.${c.depositoId} (${c.litros}L)`).join(' + ')}`
       : el.observaciones || '';
+    const detalleExtra = [
+      baseDetalle,
+      (Number(el.mermaLitros) || 0) > 0 ? `Merma: ${el.mermaLitros} L` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
     const unidad = el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg pasta' : 'L';
 
     return {
@@ -297,11 +305,19 @@ export const exportOfficialRegistryPDF = (
     addHeader('LIBRO DE ELABORACIÓN Y PRÁCTICAS ENOLÓGICAS', 'Control de operaciones, trasiegos, sulfitado y correcciones');
 
     const bodyData = data.elaboraciones.map((el) => {
-      const detalle = el.operacionRealizada === 'Sulfitado'
-        ? el.cantidadSulfitado || '-'
+      const baseDet = el.operacionRealizada === 'Sulfitado'
+        ? `${el.cantidadSulfitado || ''}${el.sulfitadoConcentracion ? ` (Conc. ${el.sulfitadoConcentracion})` : ''}`
         : el.operacionRealizada === 'Correcciones'
-        ? el.detalleCorreccion || '-'
-        : el.observaciones || '-';
+        ? el.detalleCorreccion || ''
+        : el.mezclaComponentes && el.mezclaComponentes.length > 0
+        ? `Mezcla: ${el.mezclaComponentes.map((c) => `Dep.${c.depositoId} (${c.litros}L)`).join(' + ')}`
+        : el.observaciones || '';
+      const detalle = [
+        baseDet,
+        (Number(el.mermaLitros) || 0) > 0 ? `Merma: ${el.mermaLitros} L` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || '-';
       const unidad = el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg' : 'L';
 
       return [
@@ -468,9 +484,40 @@ export const exportLotAuditDossierPDF = (
   if (!embotellado) return;
 
   const deposito = data.depositos.find((d) => d.id === embotellado.depositoProcedenciaId);
-  const entradasRelacionadas = data.entradas.filter((e) => e.depositoDestinoId === embotellado.depositoProcedenciaId);
+  const tracedDepIds = new Set<string>([embotellado.depositoProcedenciaId]);
+  const depQueue = [embotellado.depositoProcedenciaId];
+  while (depQueue.length > 0) {
+    const cur = depQueue.shift()!;
+    data.elaboraciones.forEach((el) => {
+      const targetId =
+        el.destinoTipo === 'deposito' && el.depositoDestinoId
+          ? el.depositoDestinoId
+          : el.depositoOrigenId;
+      if (targetId === cur && el.mezclaComponentes && el.mezclaComponentes.length > 0) {
+        el.mezclaComponentes.forEach((c) => {
+          if (c.depositoId && !tracedDepIds.has(c.depositoId)) {
+            tracedDepIds.add(c.depositoId);
+            depQueue.push(c.depositoId);
+          }
+        });
+      }
+      if (
+        el.destinoTipo === 'deposito' &&
+        el.depositoDestinoId === cur &&
+        el.depositoOrigenId &&
+        !tracedDepIds.has(el.depositoOrigenId)
+      ) {
+        tracedDepIds.add(el.depositoOrigenId);
+        depQueue.push(el.depositoOrigenId);
+      }
+    });
+  }
+  const entradasRelacionadas = data.entradas.filter((e) => tracedDepIds.has(e.depositoDestinoId));
   const elaboracionesRelacionadas = data.elaboraciones.filter(
-    (el) => el.depositoOrigenId === embotellado.depositoProcedenciaId || el.depositoDestinoId === embotellado.depositoProcedenciaId
+    (el) =>
+      tracedDepIds.has(el.depositoOrigenId) ||
+      (el.depositoDestinoId ? tracedDepIds.has(el.depositoDestinoId) : false) ||
+      Boolean(el.mezclaComponentes?.some((c) => tracedDepIds.has(c.depositoId)))
   );
   const salidasDelLote = data.salidas.filter((s) => s.lote.toUpperCase() === lotNumber.toUpperCase());
 
@@ -555,11 +602,19 @@ export const exportLotAuditDossierPDF = (
   doc.text('2. OPERACIONES Y TRATAMIENTOS ENOLÓGICOS EN BODEGA', 14, currentY2);
 
   const elabBody = elaboracionesRelacionadas.map((el) => {
-    const detalle = el.operacionRealizada === 'Sulfitado'
-      ? el.cantidadSulfitado || '-'
+    const baseDet = el.operacionRealizada === 'Sulfitado'
+      ? `${el.cantidadSulfitado || ''}${el.sulfitadoConcentracion ? ` (Conc. ${el.sulfitadoConcentracion})` : ''}`
       : el.operacionRealizada === 'Correcciones'
-      ? el.detalleCorreccion || '-'
-      : '-';
+      ? el.detalleCorreccion || ''
+      : el.mezclaComponentes && el.mezclaComponentes.length > 0
+      ? `Mezcla: ${el.mezclaComponentes.map((c) => `Dep.${c.depositoId} (${c.litros}L)`).join(' + ')}`
+      : '';
+    const detalle = [
+      baseDet,
+      (Number(el.mermaLitros) || 0) > 0 ? `Merma: ${el.mermaLitros} L` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ') || '-';
 
     return [
       el.fecha,

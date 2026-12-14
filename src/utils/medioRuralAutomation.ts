@@ -27,19 +27,65 @@ const toGalegoColor = (tipo: TipoVino): 'Branco' | 'Tinto' | 'Rosado' => {
 
 const isBlancoColumn = (tipo: TipoVino) => tipo === 'Blanco';
 
+const parseConcentrationGPerMl = (concText?: string): number | null => {
+  const txt = (concText || '').trim();
+  if (!txt) return null;
+  const m = txt.match(/(\d+(?:[.,]\d+)?)\s*(%|g\/l|g\/hl|mg\/l)?/i);
+  if (!m) return null;
+  const val = Number(m[1].replace(',', '.'));
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = (m[2] || '').toLowerCase();
+  if (unit === 'g/l') return val / 1000;
+  if (unit === 'g/hl') return val / 100000;
+  if (unit === 'mg/l') return val / 1000000;
+  // "%" or bare number <= 100 treated as % p/v (g per 100 ml)
+  return val <= 100 ? val / 100 : val / 1000;
+};
+
 const parseDoseGlAndKg = (
   rawText: string | undefined,
   litros: number,
-  defaultDoseGl: number
-): { doseGl: number; kg: number; rawLabel: string } => {
+  defaultDoseGl: number,
+  concentrationText?: string
+): {
+  doseGl: number;
+  kg: number;
+  solutionLiters?: number;
+  isLiquidMl: boolean;
+  rawLabel: string;
+} => {
   const txt = (rawText || '').trim();
-  const match = txt.match(/(\d+(?:[.,]\d+)?)\s*(g\/hl|g\/l|mg\/l|kg|g)?/i);
+  const match = txt.match(/(\d+(?:[.,]\d+)?)\s*(ml\/hl|ml\/l|g\/hl|g\/l|mg\/l|kg|ml|g)?/i);
   let doseGl = defaultDoseGl;
   if (match) {
     const val = Number(match[1].replace(',', '.'));
     const unit = (match[2] || '').toLowerCase();
     if (Number.isFinite(val) && val > 0) {
-      if (unit === 'g/hl') {
+      if (unit === 'ml/l' || unit === 'ml/hl' || (!unit && Boolean(concentrationText?.trim()))) {
+        const mlPerL = unit === 'ml/hl' ? val / 100 : val;
+        const concGPerMl = parseConcentrationGPerMl(concentrationText) ?? 0.15;
+        const activeDoseGl = round3(mlPerL * concGPerMl);
+        const solutionLiters = round3((mlPerL * litros) / 1000);
+        const activeKg = round3((activeDoseGl * litros) / 1000);
+        return {
+          doseGl: activeDoseGl,
+          kg: activeKg,
+          solutionLiters,
+          isLiquidMl: true,
+          rawLabel: txt || `${mlPerL} ml/L`,
+        };
+      } else if (unit === 'ml') {
+        const solutionLiters = round3(val / 1000);
+        const concGPerMl = parseConcentrationGPerMl(concentrationText) ?? 0.15;
+        const activeKg = round3(val * concGPerMl * 0.001);
+        return {
+          doseGl: litros > 0 ? round3((val * concGPerMl) / litros) : defaultDoseGl,
+          kg: activeKg,
+          solutionLiters,
+          isLiquidMl: true,
+          rawLabel: txt,
+        };
+      } else if (unit === 'g/hl') {
         doseGl = round3(val / 100);
       } else if (unit === 'mg/l') {
         doseGl = round3(val / 1000);
@@ -48,13 +94,15 @@ const parseDoseGlAndKg = (
         return {
           doseGl: litros > 0 ? round3((kgDirect * 1000) / litros) : defaultDoseGl,
           kg: kgDirect,
+          isLiquidMl: false,
           rawLabel: txt,
         };
       } else if (unit === 'g') {
         const kgDirect = round3(val / 1000);
         return {
-          doseGl: litros > 0 ? round3((val) / litros) : defaultDoseGl,
+          doseGl: litros > 0 ? round3(val / litros) : defaultDoseGl,
           kg: kgDirect,
+          isLiquidMl: false,
           rawLabel: txt,
         };
       } else {
@@ -63,7 +111,7 @@ const parseDoseGlAndKg = (
     }
   }
   const kg = round3((doseGl * litros) / 1000);
-  return { doseGl, kg, rawLabel: txt || `${doseGl} g/l` };
+  return { doseGl, kg, isLiquidMl: false, rawLabel: txt || `${doseGl} g/l` };
 };
 
 // ============================================================================
@@ -155,7 +203,7 @@ export const buildMedioRuralL1SalidaFromEmbotellado = (
 };
 
 export const shouldElaboracionGenerateL1Salida = (el: ElaboracionRegistro): boolean => {
-  return el.destinoTipo === 'merma_limpieza';
+  return el.destinoTipo === 'merma_limpieza' || (Number(el.mermaLitros) || 0) > 0;
 };
 
 export const buildMedioRuralL1SalidaFromElab = (
@@ -167,20 +215,27 @@ export const buildMedioRuralL1SalidaFromElab = (
     el.tipoVino || inferTipoVinoFromVarieties(el.porcentajesVariedades, dep?.vinoNombre);
   const blanco = isBlancoColumn(tipo);
   const anada = el.anada || dep?.anoCosecha || Number(el.fecha.slice(0, 4));
+  const mermaL = Number(el.mermaLitros) || 0;
+  const lossLitros = mermaL > 0 ? mermaL : el.cantidadLitros;
 
   return {
     id: `MR-L1-SAL-${el.id}`,
     data: el.fecha,
     docClase: '',
     docNumeroReferencia: el.id,
-    destino: 'Fin FA / Merma e lías',
+    destino:
+      el.destinoTipo === 'merma_limpieza'
+        ? 'Fin FA / Merma e lías'
+        : `Merma (${el.operacionRealizada})`,
     zonaViticola: 'C II',
-    vinoBrancos: blanco ? el.cantidadLitros : undefined,
-    vinoTintos: !blanco ? el.cantidadLitros : undefined,
-    outrosDesignacion: 'Lías',
-    outrosCantidade: `${el.cantidadLitros} l`,
+    vinoBrancos: blanco ? lossLitros : undefined,
+    vinoTintos: !blanco ? lossLitros : undefined,
+    outrosDesignacion: 'Merma / Lías',
+    outrosCantidade: `${lossLitros} l`,
     graduacionTotal: el.gradoAlcoholico ?? 12.5,
-    observacions: `Dep. ${el.depositoOrigenId} · Añada ${anada} · ${el.operacionRealizada}`,
+    observacions: `Dep. ${el.depositoOrigenId} · Añada ${anada} · ${el.operacionRealizada}${
+      el.identificacionVino ? ` · ID: ${el.identificacionVino}` : ''
+    }`,
     origenMovimientoId: el.id,
     origenAutomatico: 'Elaboración',
     fechaRegistro: new Date().toISOString(),
@@ -443,12 +498,25 @@ export const buildMedioRuralL3FromElaboracion = (
   };
 
   if (el.operacionRealizada === 'Sulfitado') {
-    const { kg, rawLabel } = parseDoseGlAndKg(el.cantidadSulfitado, el.cantidadLitros, 0.3);
+    const parsed = parseDoseGlAndKg(
+      el.cantidadSulfitado,
+      el.cantidadLitros,
+      0.3,
+      el.sulfitadoConcentracion
+    );
+    const concSuffix = el.sulfitadoConcentracion?.trim()
+      ? ` · Conc. ${el.sulfitadoConcentracion.trim()}`
+      : '';
     return {
       ...base,
-      outrosProduto: 'Metabisulfito potásico (SO2)',
-      outrosGradConcentracion: rawLabel || 'E-224 · 57% SO2',
-      outrosSaidaLitroKg: kg,
+      outrosProduto: parsed.isLiquidMl
+        ? 'Sulfuroso líquido (SO2)'
+        : 'Metabisulfito potásico (SO2)',
+      outrosGradConcentracion: `${parsed.rawLabel || 'E-224'}${concSuffix}`,
+      outrosSaidaLitroKg:
+        parsed.isLiquidMl && parsed.solutionLiters !== undefined
+          ? parsed.solutionLiters
+          : parsed.kg,
     };
   }
 
@@ -588,12 +656,28 @@ export const buildMedioRuralL4FromElaboracion = (
   };
 
   if (el.operacionRealizada === 'Sulfitado') {
-    const { doseGl, kg } = parseDoseGlAndKg(el.cantidadSulfitado, el.cantidadLitros, 0.3);
+    const parsed = parseDoseGlAndKg(
+      el.cantidadSulfitado,
+      el.cantidadLitros,
+      0.3,
+      el.sulfitadoConcentracion
+    );
+    const concInfo = el.sulfitadoConcentracion?.trim()
+      ? ` · Conc. ${el.sulfitadoConcentracion.trim()}`
+      : '';
     return {
       ...base,
-      sulfitadoProduto: 'Metabisulfito potásico (SO2)',
-      sulfitadoDoseGl: doseGl,
-      sulfitadoCantidadeKg: kg,
+      sulfitadoProduto: parsed.isLiquidMl
+        ? `Sulfuroso líquido (${el.sulfitadoConcentracion?.trim() || 'SO2'})`
+        : 'Metabisulfito potásico (SO2)',
+      sulfitadoDoseGl: parsed.doseGl,
+      sulfitadoCantidadeKg:
+        parsed.isLiquidMl && parsed.solutionLiters !== undefined
+          ? parsed.solutionLiters
+          : parsed.kg,
+      observacions: `${el.operacionRealizada}${
+        el.cantidadSulfitado ? ` (${el.cantidadSulfitado}${concInfo})` : ''
+      } · Parte ${el.id}`,
     };
   }
 
@@ -730,31 +814,61 @@ export const buildMedioRuralL5FromElaboracion = (
   const anada = el.anada || depOri?.anoCosecha || Number(el.fecha.slice(0, 4));
   const grad = el.gradoAlcoholico ?? 12.6;
   const gradFmt = String(grad).replace('.', ',');
+  const mixList = (el.mezclaComponentes || []).filter(
+    (c) => c.depositoId && Number(c.litros) > 0
+  );
+  const hasMultiMix = mixList.length > 0;
   const isCoupage =
     el.operacionRealizada === 'Ensamblaje / Coupage' &&
-    el.depositoDestinoId &&
-    el.depositoDestinoId !== el.depositoOrigenId;
+    (hasMultiMix ||
+      (Boolean(el.depositoDestinoId) && el.depositoDestinoId !== el.depositoOrigenId));
+  const targetDepId =
+    el.destinoTipo === 'deposito' && el.depositoDestinoId
+      ? el.depositoDestinoId
+      : el.depositoOrigenId;
+  const mixSummary = hasMultiMix
+    ? mixList.map((c) => `Dep. ${c.depositoId} (${round2(c.litros)} l)`).join(' + ')
+    : '';
+  const extraMixComponents = hasMultiMix
+    ? mixList.filter((c) => c.depositoId !== el.depositoOrigenId)
+    : [];
 
   return {
     id: `MR-L5-${el.id}`,
     num,
     dataInicio: el.fecha,
     procesoCodigo: getProcesoCodigoArt10(el.operacionRealizada),
-    partidaIdenEnvases: `Dep. ${el.depositoOrigenId}`,
+    partidaIdenEnvases: hasMultiMix ? mixSummary : `Dep. ${el.depositoOrigenId}`,
     partidaProduto: `Viño ${colorGal} ${anada} (${depOri?.vinoNombre || `Dep. ${el.depositoOrigenId}`})`,
     partidaLitrosUtilizados: round2(el.cantidadLitros),
     partidaGradDensidade: `${gradFmt}% / 0,992`,
-    incorporadoProduto: isCoupage
+    incorporadoProduto: hasMultiMix
+      ? extraMixComponents.length > 0
+        ? extraMixComponents.map((c) => `Viño Dep. ${c.depositoId}`).join(' + ')
+        : `Mezcla (${mixSummary})`
+      : isCoupage
       ? `Viño ${depDest?.vinoNombre || `Dep. ${el.depositoDestinoId}`}`
       : '',
     incorporadoGradDensidade: isCoupage ? `${gradFmt}%` : '',
-    incorporadoCantidadeLKg: isCoupage ? `${round2(el.cantidadLitros)} l` : '',
-    finalIdenEnvases: `Dep. ${el.depositoDestinoId || el.depositoOrigenId}`,
-    finalProduto: `Viño ${colorGal} ${anada} (${depDest?.vinoNombre || depOri?.vinoNombre || `Dep. ${el.depositoDestinoId || el.depositoOrigenId}`})`,
+    incorporadoCantidadeLKg: hasMultiMix
+      ? extraMixComponents.length > 0
+        ? `${round2(extraMixComponents.reduce((s, c) => s + Number(c.litros), 0))} l`
+        : `${round2(el.cantidadLitros)} l`
+      : isCoupage
+      ? `${round2(el.cantidadLitros)} l`
+      : '',
+    finalIdenEnvases: `Dep. ${targetDepId}`,
+    finalProduto: `Viño ${colorGal} ${anada} (${depDest?.vinoNombre || depOri?.vinoNombre || `Dep. ${targetDepId}`})`,
     finalLitrosObtidos: round2(el.cantidadLitros),
     finalGradAdq: round2(grad),
     finalGradTotal: round2(grad),
-    observacions: `Parte ${el.id} · Añada ${anada} · ${el.destinoTipo === 'deposito' ? 'Trasiego' : 'Proceso en depósito'}`,
+    observacions: `Parte ${el.id} · Añada ${anada} · ${
+      hasMultiMix
+        ? `Ensamblaje (${mixSummary})`
+        : el.destinoTipo === 'deposito'
+        ? 'Trasiego'
+        : 'Proceso en depósito'
+    }${(Number(el.mermaLitros) || 0) > 0 ? ` · Merma: ${el.mermaLitros} l` : ''}`,
     origenMovimientoId: el.id,
     origenAutomatico: 'Elaboración',
     fechaRegistro: new Date().toISOString(),
