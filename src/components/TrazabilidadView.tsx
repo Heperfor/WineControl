@@ -165,6 +165,19 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
       while (queue.length > 0) {
         const cur = queue.shift()!;
         elaboraciones.forEach((el) => {
+          const targetId =
+            el.destinoTipo === 'deposito' && el.depositoDestinoId
+              ? el.depositoDestinoId
+              : el.depositoOrigenId;
+          const mix = el.mezclaComponentes || [];
+          if (mix.length > 0 && targetId === cur) {
+            mix.forEach((c) => {
+              if (c.depositoId && !depIds.has(c.depositoId)) {
+                depIds.add(c.depositoId);
+                queue.push(c.depositoId);
+              }
+            });
+          }
           if (
             el.destinoTipo === 'deposito' &&
             el.depositoDestinoId === cur &&
@@ -183,6 +196,18 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
       while (queue.length > 0) {
         const cur = queue.shift()!;
         elaboraciones.forEach((el) => {
+          const targetId =
+            el.destinoTipo === 'deposito' && el.depositoDestinoId
+              ? el.depositoDestinoId
+              : el.depositoOrigenId;
+          if (
+            el.mezclaComponentes?.some((c) => c.depositoId === cur) &&
+            targetId &&
+            !depIds.has(targetId)
+          ) {
+            depIds.add(targetId);
+            queue.push(targetId);
+          }
           if (
             el.destinoTipo === 'deposito' &&
             el.depositoOrigenId === cur &&
@@ -248,18 +273,30 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
     // Order deposits topologically (origin deposits before transfer destination deposits)
     const relatedDepsRaw = depositos.filter((d) => depIds.has(d.id));
     const relatedDepositos = [...relatedDepsRaw].sort((a, b) => {
-      const aToB = elaboraciones.some(
-        (el) =>
-          el.destinoTipo === 'deposito' &&
-          el.depositoOrigenId === a.id &&
-          el.depositoDestinoId === b.id
-      );
-      const bToA = elaboraciones.some(
-        (el) =>
-          el.destinoTipo === 'deposito' &&
-          el.depositoOrigenId === b.id &&
-          el.depositoDestinoId === a.id
-      );
+      const aToB = elaboraciones.some((el) => {
+        const targetId =
+          el.destinoTipo === 'deposito' && el.depositoDestinoId
+            ? el.depositoDestinoId
+            : el.depositoOrigenId;
+        return (
+          (el.destinoTipo === 'deposito' &&
+            el.depositoOrigenId === a.id &&
+            el.depositoDestinoId === b.id) ||
+          (targetId === b.id && Boolean(el.mezclaComponentes?.some((c) => c.depositoId === a.id)))
+        );
+      });
+      const bToA = elaboraciones.some((el) => {
+        const targetId =
+          el.destinoTipo === 'deposito' && el.depositoDestinoId
+            ? el.depositoDestinoId
+            : el.depositoOrigenId;
+        return (
+          (el.destinoTipo === 'deposito' &&
+            el.depositoOrigenId === b.id &&
+            el.depositoDestinoId === a.id) ||
+          (targetId === a.id && Boolean(el.mezclaComponentes?.some((c) => c.depositoId === b.id)))
+        );
+      });
       if (aToB && !bToA) return -1;
       if (bToA && !aToB) return 1;
       return a.codigo.localeCompare(b.codigo, 'es', { numeric: true });
@@ -269,7 +306,8 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
       .filter(
         (el) =>
           depIds.has(el.depositoOrigenId) ||
-          (el.depositoDestinoId ? depIds.has(el.depositoDestinoId) : false)
+          (el.depositoDestinoId ? depIds.has(el.depositoDestinoId) : false) ||
+          Boolean(el.mezclaComponentes?.some((c) => depIds.has(c.depositoId)))
       )
       .sort((a, b) => a.fecha.localeCompare(b.fecha));
 
@@ -315,12 +353,33 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
     });
 
     transferEdges.forEach((tr) => {
+      if (tr.mezclaComponentes && tr.mezclaComponentes.length > 0) return;
       edges.push({
         id: `edge-tr-${tr.id}`,
         from: `node-dep-${tr.depositoOrigenId}`,
         to: `node-dep-${tr.depositoDestinoId}`,
         label: `Trasiego ${tr.cantidadLitros} L`,
         stroke: '#4338ca',
+      });
+    });
+
+    relatedElaboraciones.forEach((el) => {
+      if (!el.mezclaComponentes || el.mezclaComponentes.length === 0) return;
+      const targetId =
+        el.destinoTipo === 'deposito' && el.depositoDestinoId
+          ? el.depositoDestinoId
+          : el.depositoOrigenId;
+      if (!depIds.has(targetId)) return;
+      el.mezclaComponentes.forEach((comp, idx) => {
+        if (comp.depositoId && comp.depositoId !== targetId && depIds.has(comp.depositoId)) {
+          edges.push({
+            id: `edge-mix-${el.id}-${idx}-${comp.depositoId}`,
+            from: `node-dep-${comp.depositoId}`,
+            to: `node-dep-${targetId}`,
+            label: `Mezcla ${comp.litros} L`,
+            stroke: '#6d28d9',
+          });
+        }
       });
     });
 
@@ -1262,7 +1321,8 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
               {traceGraph.elaboraciones.filter(
                 (el) =>
                   el.depositoOrigenId === selectedNode.data.id ||
-                  el.depositoDestinoId === selectedNode.data.id
+                  el.depositoDestinoId === selectedNode.data.id ||
+                  Boolean(el.mezclaComponentes?.some((c) => c.depositoId === selectedNode.data.id))
               ).length > 0 && (
                 <div className="space-y-1.5">
                   <span className="font-bold text-stone-700 block">
@@ -1272,7 +1332,8 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                     .filter(
                       (el) =>
                         el.depositoOrigenId === selectedNode.data.id ||
-                        el.depositoDestinoId === selectedNode.data.id
+                        el.depositoDestinoId === selectedNode.data.id ||
+                        Boolean(el.mezclaComponentes?.some((c) => c.depositoId === selectedNode.data.id))
                     )
                     .map((el) => (
                       <div
@@ -1286,7 +1347,20 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                             {el.operacionRealizada === 'Encubado pasta (Despalillado)' ? 'kg pasta' : 'L'})
                           </span>
                           {el.cantidadSulfitado && (
-                            <span className="text-indigo-800 ml-2">· {el.cantidadSulfitado}</span>
+                            <span className="text-indigo-800 ml-2">
+                              · {el.cantidadSulfitado}
+                              {el.sulfitadoConcentracion ? ` (Conc.: ${el.sulfitadoConcentracion})` : ''}
+                            </span>
+                          )}
+                          {(Number(el.mermaLitros) || 0) > 0 && (
+                            <span className="text-rose-700 font-bold ml-2">
+                              · Merma: -{el.mermaLitros} L
+                            </span>
+                          )}
+                          {el.mezclaComponentes && el.mezclaComponentes.length > 0 && (
+                            <span className="text-indigo-900 font-semibold ml-2">
+                              · Mezcla: {el.mezclaComponentes.map((c) => `${c.depositoId} (${c.litros}L)`).join(' + ')}
+                            </span>
                           )}
                           {el.detalleCorreccion && (
                             <span className="text-indigo-800 ml-2">· {el.detalleCorreccion}</span>
@@ -1428,18 +1502,34 @@ export const TrazabilidadView: React.FC<TrazabilidadViewProps> = ({
                       </span>
                     )}
                     <span className="text-[11px] font-semibold text-indigo-800 bg-indigo-50 px-2 py-0.5 rounded">
-                      Dep. {el.depositoOrigenId}
-                      {el.depositoDestinoId && el.depositoDestinoId !== el.depositoOrigenId
-                        ? ` ➔ Dep. ${el.depositoDestinoId}`
-                        : ''}
+                      {el.mezclaComponentes && el.mezclaComponentes.length > 0
+                        ? `Mezcla (${el.mezclaComponentes.map((c) => `${c.depositoId}: ${c.litros}L`).join(' + ')}) ➔ Dep. ${
+                            el.destinoTipo === 'deposito' && el.depositoDestinoId
+                              ? el.depositoDestinoId
+                              : el.depositoOrigenId
+                          }`
+                        : `Dep. ${el.depositoOrigenId}${
+                            el.depositoDestinoId && el.depositoDestinoId !== el.depositoOrigenId
+                              ? ` ➔ Dep. ${el.depositoDestinoId}`
+                              : ''
+                          }`}
                     </span>
+                    {(Number(el.mermaLitros) || 0) > 0 && (
+                      <span className="text-[11px] font-bold text-rose-800 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                        Merma: -{el.mermaLitros} L
+                      </span>
+                    )}
                   </div>
                   <div className="text-stone-500 mt-0.5">
                     {el.fecha} · {el.cantidadLitros}{' '}
                     {el.operacionRealizada === 'Encubado pasta (Despalillado)'
                       ? 'kg pasta intervenidos'
                       : 'L intervenidos'}
-                    {el.cantidadSulfitado ? ` · Dosis: ${el.cantidadSulfitado}` : ''}
+                    {el.cantidadSulfitado
+                      ? ` · Dosis: ${el.cantidadSulfitado}${
+                          el.sulfitadoConcentracion ? ` (Conc.: ${el.sulfitadoConcentracion})` : ''
+                        }`
+                      : ''}
                     {el.detalleCorreccion ? ` · Dosis: ${el.detalleCorreccion}` : ''}
                   </div>
                 </div>

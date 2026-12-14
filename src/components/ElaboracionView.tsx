@@ -10,8 +10,10 @@ import {
 } from 'lucide-react';
 import { useWinery } from '../context/WineryContext';
 import {
+  Deposito,
   ElaboracionDestinoItem,
   ElaboracionRegistro,
+  MezclaComponenteItem,
   OperacionElaboracion,
   TIPOS_VINO,
   TipoVino,
@@ -32,12 +34,9 @@ import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 const OPERACIONES_ENOLOGICAS: OperacionElaboracion[] = [
   'Battonage sobre lías finas',
   'Clarificación',
-  'Correcciones',
   'Descube/Prensado',
   'Desfangado estático en frío',
   'Ensamblaje / Coupage',
-  'Estabilización por frío',
-  'Fermentación maloláctica',
   'Filtración',
   'Fin FA',
   'Sulfitado',
@@ -48,7 +47,18 @@ const OPERACIONES_FILTRO: OperacionElaboracion[] = [
   'Entrada mosto (Prensa)',
   'Encubado pasta (Despalillado)',
   ...OPERACIONES_ENOLOGICAS,
+  'Correcciones',
+  'Estabilización por frío',
+  'Fermentación maloláctica',
 ];
+
+const parseSulfitadoMlL = (raw?: string): string => {
+  const txt = (raw || '').trim();
+  if (!txt) return '';
+  const mlMatch = txt.match(/^(\d+(?:[.,]\d+)?)\s*(?:ml\/l)?$/i);
+  if (mlMatch) return mlMatch[1].replace(',', '.');
+  return '';
+};
 
 const isPastaKgElab = (el: ElaboracionRegistro): boolean =>
   el.operacionRealizada === 'Encubado pasta (Despalillado)';
@@ -72,6 +82,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     depositos,
     entradasUva,
     elaboraciones,
+    embotellados,
     addElaboracion,
     addElaboracionMulti,
     updateElaboracion,
@@ -109,6 +120,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     tipoVino: TipoVino;
     anada: number;
     gradoAlcoholico: number;
+    tieneMerma: boolean;
+    mermaLitros: number;
+    sulfitadoMlL: string;
+    sulfitadoConcentracion: string;
     cantidadSulfitado: string;
     detalleCorreccion: string;
     identificacionVino: string;
@@ -126,6 +141,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     tipoVino: 'Blanco',
     anada: new Date().getFullYear(),
     gradoAlcoholico: 12.5,
+    tieneMerma: false,
+    mermaLitros: 0,
+    sulfitadoMlL: '',
+    sulfitadoConcentracion: '',
     cantidadSulfitado: '',
     detalleCorreccion: '',
     identificacionVino: '',
@@ -137,6 +156,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
   const [multiDestinos, setMultiDestinos] = useState<
     Array<{ depositoDestinoId: string; cantidadLitros: number; identificacionVino: string }>
   >([]);
+  const [mezclaComponentes, setMezclaComponentes] = useState<MezclaComponenteItem[]>([]);
 
   const inferTankTipoVino = (depId: string, vars: Array<{ variedad: string; porcentaje: number }>): TipoVino => {
     const depObj = depositos.find((d) => d.id === depId);
@@ -173,6 +193,111 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       ),
     [depositos]
   );
+
+  const getTankLitersAtDate = (dep: Deposito, targetDate: string): number => {
+    const refDate = targetDate || getLocalIsoDate();
+    let liters = Number(dep.litrosActuales) || 0;
+
+    entradasUva.forEach((ent) => {
+      if ((ent.fecha || '') > refDate && ent.depositoDestinoId === dep.id) {
+        const added =
+          Number(ent.litrosMosto) || Math.round((Number(ent.kgTotales) || 0) * 0.68);
+        liters -= added;
+      }
+    });
+
+    elaboraciones.forEach((el) => {
+      if ((el.fecha || '') <= refDate) return;
+      const mix = (el.mezclaComponentes || []).filter(
+        (c) => Boolean(c.depositoId) && Number(c.litros) > 0
+      );
+      if (mix.length > 0) {
+        const targetId =
+          el.destinoTipo === 'deposito' && el.depositoDestinoId
+            ? el.depositoDestinoId
+            : el.depositoOrigenId;
+        const totalMix = mix.reduce((s, c) => s + Number(c.litros), 0);
+        const outHere = mix
+          .filter((c) => c.depositoId === dep.id)
+          .reduce((s, c) => s + Number(c.litros), 0);
+        const inHere = dep.id === targetId ? totalMix : 0;
+        const mermaHere =
+          dep.id === el.depositoOrigenId ? Math.max(0, Number(el.mermaLitros) || 0) : 0;
+        liters -= inHere - outHere - mermaHere;
+        return;
+      }
+
+      const isTransferOut =
+        el.destinoTipo === 'deposito' &&
+        Boolean(el.depositoDestinoId) &&
+        el.depositoDestinoId !== el.depositoOrigenId;
+      const isLegacyLoss = el.destinoTipo === 'merma_limpieza';
+      const mermaOut = isLegacyLoss ? 0 : Math.max(0, Number(el.mermaLitros) || 0);
+      if (el.depositoOrigenId === dep.id) {
+        liters +=
+          (isTransferOut || isLegacyLoss ? Number(el.cantidadLitros) || 0 : 0) + mermaOut;
+      }
+      if (isTransferOut && el.depositoDestinoId === dep.id) {
+        liters -= Number(el.cantidadLitros) || 0;
+      }
+    });
+
+    embotellados.forEach((emb) => {
+      if ((emb.fecha || '') > refDate && emb.depositoProcedenciaId === dep.id) {
+        liters += Number(emb.cantidadLitros) || 0;
+      }
+    });
+
+    const rounded = Math.round(liters * 10) / 10;
+    const cap = Number(dep.capacidadLitros) || 0;
+    return cap > 0 ? Math.min(cap, Math.max(0, rounded)) : Math.max(0, rounded);
+  };
+
+  const computeBlendVarietiesAndTipo = (
+    components: MezclaComponenteItem[],
+    fallbackVars: Array<{ variedad: string; porcentaje: number }>,
+    fallbackTipo: TipoVino
+  ): {
+    porcentajesVariedades: Array<{ variedad: string; porcentaje: number }>;
+    tipoVino: TipoVino;
+  } => {
+    const valid = components.filter((c) => c.depositoId && Number(c.litros) > 0);
+    if (valid.length === 0) {
+      return { porcentajesVariedades: fallbackVars, tipoVino: fallbackTipo };
+    }
+    const varLitersMap = new Map<string, number>();
+    valid.forEach((comp) => {
+      const depObj = depositos.find((d) => d.id === comp.depositoId);
+      const compVars =
+        depObj && depObj.variedades.length > 0
+          ? depObj.variedades.map((v) => ({
+              variedad: v.variedad,
+              weight: Number(v.litros) || Number(v.porcentaje) || 0,
+            }))
+          : [];
+      const totalW = compVars.reduce((s, v) => s + v.weight, 0);
+      if (totalW > 0) {
+        compVars.forEach((v) => {
+          const addL = (v.weight / totalW) * Number(comp.litros);
+          varLitersMap.set(v.variedad, (varLitersMap.get(v.variedad) || 0) + addL);
+        });
+      }
+    });
+    const totalVarL = Array.from(varLitersMap.values()).reduce((s, n) => s + n, 0);
+    if (totalVarL <= 0) {
+      return { porcentajesVariedades: fallbackVars, tipoVino: fallbackTipo };
+    }
+    const pcts = Array.from(varLitersMap.entries())
+      .map(([variedad, l]) => ({
+        variedad,
+        porcentaje: Math.max(1, Math.round((l / totalVarL) * 100)),
+      }))
+      .sort((a, b) => b.porcentaje - a.porcentaje);
+    return {
+      porcentajesVariedades: pcts,
+      tipoVino: inferTipoVinoFromVarieties(pcts),
+    };
+  };
 
   const getFirstOtherTankId = (origenId: string, excludeIds: string[] = []): string => {
     const candidate =
@@ -258,6 +383,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       tipoVino: inferTankTipoVino(chosenDepId, initialVars),
       anada: inferTankAnada(chosenDepId, Number(today.slice(0, 4))),
       gradoAlcoholico: inferTankGrado(chosenDepId),
+      tieneMerma: false,
+      mermaLitros: 0,
+      sulfitadoMlL: '',
+      sulfitadoConcentracion: '',
       cantidadSulfitado: '',
       detalleCorreccion: '',
       identificacionVino: defaultWineId,
@@ -271,6 +400,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
         cantidadLitros: defaultLitros,
         identificacionVino: defaultWineId,
       },
+    ]);
+    setMezclaComponentes([
+      { depositoId: chosenDepId, litros: defaultLitros },
+      ...(firstDestId ? [{ depositoId: firstDestId, litros: 0 }] : []),
     ]);
     setIsModalOpen(true);
   };
@@ -286,6 +419,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
           ? elab.depositoDestinoId
           : getFirstOtherTankId(elab.depositoOrigenId)
         : elab.depositoDestinoId || elab.depositoOrigenId;
+    const existingMerma = Number(elab.mermaLitros) || 0;
 
     setFormData({
       fecha: elab.fecha,
@@ -302,6 +436,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
           Number(elab.fecha?.slice(0, 4)) || new Date().getFullYear()
         ),
       gradoAlcoholico: elab.gradoAlcoholico ?? inferTankGrado(elab.depositoOrigenId),
+      tieneMerma: existingMerma > 0,
+      mermaLitros: existingMerma,
+      sulfitadoMlL: parseSulfitadoMlL(elab.cantidadSulfitado),
+      sulfitadoConcentracion: elab.sulfitadoConcentracion || '',
       cantidadSulfitado: elab.cantidadSulfitado || '',
       detalleCorreccion: elab.detalleCorreccion || '',
       identificacionVino: elab.identificacionVino || origenDep?.vinoNombre || '',
@@ -312,6 +450,11 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       porcentajesVariedades: [...elab.porcentajesVariedades],
     });
     setMultiDestinos([]);
+    setMezclaComponentes(
+      elab.mezclaComponentes && elab.mezclaComponentes.length > 0
+        ? elab.mezclaComponentes.map((c) => ({ ...c }))
+        : [{ depositoId: elab.depositoOrigenId, litros: elab.cantidadLitros }]
+    );
     setIsModalOpen(true);
   };
 
@@ -321,7 +464,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       depObj && depObj.variedades.length > 0
         ? depObj.variedades.map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }))
         : [{ variedad: VARIEDADES_PREDEFINIDAS[0], porcentaje: 100 }];
-    const nextLitros = depObj ? Number(depObj.litrosActuales) || 0 : formData.cantidadLitros;
+    const litersAtDate = depObj ? getTankLitersAtDate(depObj, formData.fecha) : formData.cantidadLitros;
+    const nextLitros = litersAtDate > 0 ? litersAtDate : Number(depObj?.litrosActuales) || 0;
     const nextWineId = depObj?.vinoNombre?.trim() || '';
     const nextDestId =
       formData.depositoDestinoId && formData.depositoDestinoId !== depId
@@ -332,7 +476,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       ...formData,
       depositoOrigenId: depId,
       depositoDestinoId: nextDestId,
-      cantidadLitros: nextLitros,
+      cantidadLitros:
+        formData.operacionRealizada === 'Ensamblaje / Coupage' ? formData.cantidadLitros : nextLitros,
       identificacionVino: nextWineId,
       porcentajesVariedades: vars,
       tipoVino: inferTankTipoVino(depId, vars),
@@ -412,10 +557,79 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     setFormData((prev) => ({ ...prev, cantidadLitros: totalToSplit }));
   };
 
+  const syncMixUpdates = (nextMix: MezclaComponenteItem[]) => {
+    setMezclaComponentes(nextMix);
+    const totalMix = nextMix.reduce((sum, r) => sum + (Number(r.litros) || 0), 0);
+    const blended = computeBlendVarietiesAndTipo(
+      nextMix,
+      formData.porcentajesVariedades,
+      formData.tipoVino
+    );
+    setFormData((prev) => ({
+      ...prev,
+      cantidadLitros: totalMix,
+      porcentajesVariedades: blended.porcentajesVariedades,
+      tipoVino: blended.tipoVino,
+    }));
+    if (!editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length === 1) {
+      setMultiDestinos([{ ...multiDestinos[0], cantidadLitros: totalMix }]);
+    }
+  };
+
+  const handleAddMixRow = () => {
+    const usedIds = mezclaComponentes.map((c) => c.depositoId).filter(Boolean);
+    const nextCandidate =
+      sortedDepositos.find(
+        (d) => !usedIds.includes(d.id) && getTankLitersAtDate(d, formData.fecha) > 0
+      ) ||
+      sortedDepositos.find((d) => !usedIds.includes(d.id)) ||
+      sortedDepositos[0];
+    if (!nextCandidate) return;
+    const defaultLiters = getTankLitersAtDate(nextCandidate, formData.fecha);
+    syncMixUpdates([
+      ...mezclaComponentes,
+      { depositoId: nextCandidate.id, litros: defaultLiters },
+    ]);
+  };
+
+  const handleRemoveMixRow = (idx: number) => {
+    if (mezclaComponentes.length <= 1) return;
+    syncMixUpdates(mezclaComponentes.filter((_, i) => i !== idx));
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.depositoOrigenId) {
       setFormError('Selecciona el depósito de origen.');
+      return;
+    }
+
+    if (formData.tieneMerma && !(Number(formData.mermaLitros) > 0)) {
+      setFormError('Introduce los litros perdidos por merma (mayores que 0).');
+      return;
+    }
+
+    if (formData.operacionRealizada === 'Sulfitado') {
+      const mlVal = Number(formData.sulfitadoMlL.replace(',', '.'));
+      if (!Number.isFinite(mlVal) || mlVal <= 0) {
+        setFormError('Introduce la cantidad de sulfitado añadida en ml por litro.');
+        return;
+      }
+      if (!formData.sulfitadoConcentracion.trim()) {
+        setFormError('Indica la concentración del sulfuroso añadido.');
+        return;
+      }
+    }
+
+    const validMix: MezclaComponenteItem[] =
+      formData.operacionRealizada === 'Ensamblaje / Coupage'
+        ? mezclaComponentes
+            .filter((c) => Boolean(c.depositoId) && Number(c.litros) > 0)
+            .map((c) => ({ depositoId: c.depositoId, litros: Number(c.litros) }))
+        : [];
+
+    if (formData.operacionRealizada === 'Ensamblaje / Coupage' && validMix.length === 0) {
+      setFormError('Añade al menos un depósito con litros > 0 para realizar el ensamblaje.');
       return;
     }
 
@@ -425,10 +639,25 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       identificacionVino,
       depositoDestinoId: singleDepositoDestinoId,
       cantidadLitros: singleCantidadLitros,
+      tieneMerma,
+      mermaLitros,
+      sulfitadoMlL,
+      sulfitadoConcentracion,
+      cantidadSulfitado: _ignoredSulf,
       ...restBase
     } = formData;
     const baseObs = stripBagazoTag(observaciones);
     const cleanWineId = identificacionVino.trim() || undefined;
+    const cleanMerma = tieneMerma && Number(mermaLitros) > 0 ? Number(mermaLitros) : undefined;
+    const cleanSulfitado =
+      restBase.operacionRealizada === 'Sulfitado'
+        ? `${sulfitadoMlL.trim().replace(',', '.')} ml/L`
+        : undefined;
+    const cleanConcentracion =
+      restBase.operacionRealizada === 'Sulfitado'
+        ? sulfitadoConcentracion.trim() || undefined
+        : undefined;
+    const cleanMix = validMix.length > 0 ? validMix : undefined;
 
     if (!editingElaboracion && restBase.destinoTipo === 'deposito') {
       const validDestinos: ElaboracionDestinoItem[] = multiDestinos
@@ -458,6 +687,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       addElaboracionMulti(
         {
           ...restBase,
+          mermaLitros: cleanMerma,
+          cantidadSulfitado: cleanSulfitado,
+          sulfitadoConcentracion: cleanConcentracion,
+          mezclaComponentes: cleanMix,
           observaciones: finalObs,
         },
         validDestinos
@@ -466,13 +699,22 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       return;
     }
 
+    const effectiveCantidad =
+      cleanMix && cleanMix.length > 0
+        ? cleanMix.reduce((s, c) => s + c.litros, 0)
+        : singleCantidadLitros;
+
     const rest = {
       ...restBase,
       depositoDestinoId: singleDepositoDestinoId,
-      cantidadLitros: singleCantidadLitros,
+      cantidadLitros: effectiveCantidad,
+      mermaLitros: cleanMerma,
+      cantidadSulfitado: cleanSulfitado,
+      sulfitadoConcentracion: cleanConcentracion,
+      mezclaComponentes: cleanMix,
     };
 
-    if (formData.cantidadLitros <= 0) {
+    if (effectiveCantidad <= 0) {
       setFormError('La cantidad en litros debe ser mayor que 0.');
       return;
     }
@@ -536,12 +778,14 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
           el.operacionRealizada.toLowerCase().includes(q) ||
           el.depositoOrigenId.toLowerCase().includes(q) ||
           (el.depositoDestinoId && el.depositoDestinoId.toLowerCase().includes(q)) ||
+          Boolean(el.mezclaComponentes?.some((c) => c.depositoId.toLowerCase().includes(q))) ||
           (el.observaciones && el.observaciones.toLowerCase().includes(q));
 
         const matchesDep =
           !selectedDepositoFilter ||
           el.depositoOrigenId === selectedDepositoFilter ||
-          el.depositoDestinoId === selectedDepositoFilter;
+          el.depositoDestinoId === selectedDepositoFilter ||
+          Boolean(el.mezclaComponentes?.some((c) => c.depositoId === selectedDepositoFilter));
         const matchesOp = !selectedOperacionFilter || el.operacionRealizada === selectedOperacionFilter;
 
         return matchesSearch && matchesDep && matchesOp;
@@ -656,7 +900,9 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
               (elab.operacionRealizada === 'Correcciones' && elab.detalleCorreccion) ? (
                 <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-950">
                   {elab.operacionRealizada === 'Sulfitado'
-                    ? `Dosis: ${elab.cantidadSulfitado}`
+                    ? `Dosis: ${elab.cantidadSulfitado}${
+                        elab.sulfitadoConcentracion ? ` · Conc.: ${elab.sulfitadoConcentracion}` : ''
+                      }`
                     : elab.detalleCorreccion}
                 </div>
               ) : elab.observaciones ? (
@@ -664,6 +910,21 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   {elab.observaciones}
                 </div>
               ) : null}
+
+              {elab.mezclaComponentes && elab.mezclaComponentes.length > 0 && (
+                <div className="p-2 rounded-xl bg-indigo-50/70 border border-indigo-200 text-[11px] font-semibold text-indigo-950">
+                  Mezcla:{' '}
+                  {elab.mezclaComponentes
+                    .map((c) => `Dep. ${c.depositoId} (${c.litros.toLocaleString('es-ES')} L)`)
+                    .join(' + ')}
+                </div>
+              )}
+
+              {(Number(elab.mermaLitros) || 0) > 0 && (
+                <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-800">
+                  Merma registrada: -{Number(elab.mermaLitros).toLocaleString('es-ES')} L
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="inline-flex items-center gap-1 font-bold text-stone-900 bg-indigo-50 text-indigo-900 px-2.5 py-1 rounded-lg border border-indigo-200">
@@ -798,11 +1059,25 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                       {elab.operacionRealizada === 'Sulfitado' && elab.cantidadSulfitado && (
                         <div className="text-xs font-semibold text-amber-800 mt-0.5">
                           Dosis: {elab.cantidadSulfitado}
+                          {elab.sulfitadoConcentracion ? ` · Conc.: ${elab.sulfitadoConcentracion}` : ''}
                         </div>
                       )}
                       {elab.operacionRealizada === 'Correcciones' && elab.detalleCorreccion && (
                         <div className="text-xs font-semibold text-indigo-800 mt-0.5">
                           Dosis: {elab.detalleCorreccion}
+                        </div>
+                      )}
+                      {elab.mezclaComponentes && elab.mezclaComponentes.length > 0 && (
+                        <div className="text-[11px] font-semibold text-indigo-900 mt-0.5 max-w-[260px]">
+                          Mezcla:{' '}
+                          {elab.mezclaComponentes
+                            .map((c) => `${c.depositoId} (${c.litros.toLocaleString('es-ES')} L)`)
+                            .join(' + ')}
+                        </div>
+                      )}
+                      {(Number(elab.mermaLitros) || 0) > 0 && (
+                        <div className="inline-block mt-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-800">
+                          Merma: -{Number(elab.mermaLitros).toLocaleString('es-ES')} L
                         </div>
                       )}
                       {elab.observaciones &&
@@ -957,13 +1232,14 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                     onChange={(e) => handleOrigenChange(e.target.value)}
                     className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white font-medium"
                   >
-                    {[...depositos]
-                      .sort((a, b) => a.codigo.localeCompare(b.codigo, 'es', { numeric: true }))
-                      .map((d) => (
+                    {sortedDepositos.map((d) => {
+                      const litrosEnFecha = getTankLitersAtDate(d, formData.fecha);
+                      return (
                         <option key={d.id} value={d.id}>
-                          {d.codigo} - {d.nombre} ({d.litrosActuales} L actuales)
+                          {d.codigo} - {d.nombre} ({d.capacidadLitros.toLocaleString('es-ES')} L) [{litrosEnFecha.toLocaleString('es-ES')} L]
                         </option>
-                      ))}
+                      );
+                    })}
                   </select>
                 </div>
               </div>
@@ -977,6 +1253,40 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   value={formData.operacionRealizada}
                   onChange={(e) => {
                     const nextOp = e.target.value as OperacionElaboracion;
+                    if (nextOp === 'Ensamblaje / Coupage') {
+                      const origenDepObj = depositos.find((d) => d.id === formData.depositoOrigenId);
+                      const origLiters = origenDepObj
+                        ? getTankLitersAtDate(origenDepObj, formData.fecha)
+                        : formData.cantidadLitros;
+                      const secondId = getFirstOtherTankId(formData.depositoOrigenId);
+                      const secondDepObj = depositos.find((d) => d.id === secondId);
+                      const secondLiters = secondDepObj
+                        ? getTankLitersAtDate(secondDepObj, formData.fecha)
+                        : 0;
+                      const initialMix: MezclaComponenteItem[] =
+                        mezclaComponentes.length >= 2
+                          ? mezclaComponentes
+                          : [
+                              { depositoId: formData.depositoOrigenId, litros: origLiters },
+                              ...(secondId ? [{ depositoId: secondId, litros: secondLiters }] : []),
+                            ];
+                      setMezclaComponentes(initialMix);
+                      const totalMix = initialMix.reduce((s, c) => s + (Number(c.litros) || 0), 0);
+                      const blended = computeBlendVarietiesAndTipo(
+                        initialMix,
+                        formData.porcentajesVariedades,
+                        formData.tipoVino
+                      );
+                      setFormData({
+                        ...formData,
+                        operacionRealizada: nextOp,
+                        cantidadLitros: totalMix,
+                        porcentajesVariedades: blended.porcentajesVariedades,
+                        tipoVino: blended.tipoVino,
+                      });
+                      return;
+                    }
+
                     setFormData({
                       ...formData,
                       operacionRealizada: nextOp,
@@ -1003,6 +1313,169 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   ))}
                 </select>
               </div>
+
+              {/* Casilla de Mermas debajo de Operación Realizada */}
+              <div className="p-3.5 rounded-xl border border-stone-200 bg-stone-50/70 space-y-2.5">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    id="elab-merma-check"
+                    type="checkbox"
+                    checked={formData.tieneMerma}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setFormData((prev) => ({
+                        ...prev,
+                        tieneMerma: checked,
+                        mermaLitros: checked ? (prev.mermaLitros > 0 ? prev.mermaLitros : 0) : 0,
+                      }));
+                    }}
+                    className="w-4 h-4 rounded border-stone-300 text-rose-900 focus:ring-rose-800 cursor-pointer"
+                  />
+                  <span className="font-semibold text-stone-800 text-sm">Mermas</span>
+                  <span className="text-xs text-stone-500">
+                    (descuenta los litros perdidos del depósito de origen y los registra en trazabilidad y libros)
+                  </span>
+                </label>
+                {formData.tieneMerma && (
+                  <div>
+                    <label htmlFor="elab-merma-litros" className="block font-medium text-rose-950 text-xs mb-1">
+                      Litros perdidos por merma *
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="elab-merma-litros"
+                        type="number"
+                        required
+                        step="any"
+                        min={0.1}
+                        placeholder="Ej. 15"
+                        value={formData.mermaLitros || ''}
+                        onChange={(e) => setFormData({ ...formData, mermaLitros: Number(e.target.value) })}
+                        className="w-full px-3 py-2 border border-rose-300 rounded-xl bg-white text-stone-900 text-sm font-bold pr-10 tabular-nums"
+                      />
+                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400 font-medium">L</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* If Ensamblaje / Coupage is selected: participating tanks & liters */}
+              {formData.operacionRealizada === 'Ensamblaje / Coupage' && (
+                <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-semibold text-indigo-950 text-xs uppercase tracking-wider">
+                        Depósitos que intervienen en la mezcla
+                      </h4>
+                      <p className="text-[11px] text-indigo-800">
+                        Indica cada depósito participante y los litros que aporta al ensamblaje.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleAddMixRow}
+                      className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-indigo-900 text-white hover:bg-indigo-800 rounded-lg cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Añadir depósito</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {mezclaComponentes.map((comp, idx) => (
+                      <div
+                        key={idx}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-xl border border-indigo-100"
+                      >
+                        <div className="sm:col-span-7">
+                          <label className="block text-[10px] font-semibold text-stone-500 mb-0.5">
+                            Depósito en la mezcla *
+                          </label>
+                          <select
+                            required
+                            value={comp.depositoId}
+                            onChange={(e) => {
+                              const newDepId = e.target.value;
+                              const depObj = depositos.find((d) => d.id === newDepId);
+                              const dateLiters = depObj ? getTankLitersAtDate(depObj, formData.fecha) : 0;
+                              const nextMix = mezclaComponentes.map((r, i) =>
+                                i === idx
+                                  ? {
+                                      depositoId: newDepId,
+                                      litros: r.litros > 0 ? r.litros : dateLiters,
+                                    }
+                                  : r
+                              );
+                              syncMixUpdates(nextMix);
+                            }}
+                            className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-medium"
+                          >
+                            {sortedDepositos.map((d) => {
+                              const litrosEnFecha = getTankLitersAtDate(d, formData.fecha);
+                              return (
+                                <option key={d.id} value={d.id}>
+                                  {d.codigo} - {d.nombre} ({d.capacidadLitros.toLocaleString('es-ES')} L) [{litrosEnFecha.toLocaleString('es-ES')} L]
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+
+                        <div className="sm:col-span-4">
+                          <label className="block text-[10px] font-semibold text-stone-500 mb-0.5">
+                            Litros a mezclar *
+                          </label>
+                          <div className="relative">
+                            <input
+                              type="number"
+                              required
+                              min={0.1}
+                              step="any"
+                              value={comp.litros || ''}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                const nextMix = mezclaComponentes.map((r, i) =>
+                                  i === idx ? { ...r, litros: val } : r
+                                );
+                                syncMixUpdates(nextMix);
+                              }}
+                              className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-lg font-bold tabular-nums text-right pr-6"
+                            />
+                            <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-stone-400">L</span>
+                          </div>
+                        </div>
+
+                        <div className="sm:col-span-1 flex justify-end sm:pt-4">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveMixRow(idx)}
+                            disabled={mezclaComponentes.length <= 1}
+                            className="p-1.5 text-stone-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer"
+                            title="Quitar depósito de la mezcla"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1 border-t border-indigo-200 tabular-nums">
+                    <span className="text-indigo-950 font-semibold">
+                      Total de la mezcla:{' '}
+                      <strong>
+                        {mezclaComponentes
+                          .reduce((sum, r) => sum + (Number(r.litros) || 0), 0)
+                          .toLocaleString('es-ES')}{' '}
+                        L
+                      </strong>
+                    </span>
+                    <span className="text-[11px] text-indigo-800">
+                      {formData.porcentajesVariedades.map((v) => `${v.variedad} ${v.porcentaje}%`).join(', ')}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {/* Tipo de Vino, Añada y Grado Alcohólico */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1057,25 +1530,83 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                 </div>
               </div>
 
-              {/* If Sulfitado is selected: Cantidad añadida */}
+              {/* If Sulfitado is selected: ml/L + concentración */}
               {formData.operacionRealizada === 'Sulfitado' && (
-                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl">
-                  <label htmlFor="elab-sulfitado" className="block font-medium text-amber-950 text-xs mb-1">
-                    Cantidad Añadida de Sulfitado (g/hL o gramos totales) *
-                  </label>
-                  <input
-                    id="elab-sulfitado"
-                    type="text"
-                    required
-                    placeholder="Ej. 35 g/hL metabisulfito potásico (o 50 g totales)"
-                    value={formData.cantidadSulfitado}
-                    onChange={(e) => setFormData({ ...formData, cantidadSulfitado: e.target.value })}
-                    className="w-full px-3 py-2 border border-amber-300 rounded-xl bg-white text-stone-900 text-sm font-semibold"
-                  />
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="elab-sulfitado" className="block font-medium text-amber-950 text-xs mb-1">
+                        Cantidad Añadida (ml por litro) *
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="elab-sulfitado"
+                          type="number"
+                          required
+                          step="any"
+                          min={0.001}
+                          placeholder="Ej. 0.4"
+                          value={formData.sulfitadoMlL}
+                          onChange={(e) => setFormData({ ...formData, sulfitadoMlL: e.target.value })}
+                          className="w-full px-3 py-2 border border-amber-300 rounded-xl bg-white text-stone-900 text-sm font-semibold pr-12 tabular-nums"
+                        />
+                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-500 font-semibold">ml/L</span>
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor="elab-sulfitado-conc" className="block font-medium text-amber-950 text-xs mb-1">
+                        Concentración del sulfuroso *
+                      </label>
+                      <input
+                        id="elab-sulfitado-conc"
+                        type="text"
+                        required
+                        list="sulfitado-conc-options"
+                        placeholder="Ej. 15% o 180 g/L"
+                        value={formData.sulfitadoConcentracion}
+                        onChange={(e) =>
+                          setFormData({ ...formData, sulfitadoConcentracion: e.target.value })
+                        }
+                        className="w-full px-3 py-2 border border-amber-300 rounded-xl bg-white text-stone-900 text-sm font-semibold"
+                      />
+                      <datalist id="sulfitado-conc-options">
+                        <option value="5%" />
+                        <option value="10%" />
+                        <option value="15%" />
+                        <option value="18%" />
+                        <option value="150 g/L" />
+                        <option value="180 g/L" />
+                      </datalist>
+                    </div>
+                  </div>
+                  {editingElaboracion &&
+                    formData.cantidadSulfitado &&
+                    !parseSulfitadoMlL(formData.cantidadSulfitado) && (
+                      <p className="text-[11px] text-amber-900">
+                        Registro anterior: <strong>{formData.cantidadSulfitado}</strong>
+                      </p>
+                    )}
+                  {Number(formData.sulfitadoMlL.replace(',', '.')) > 0 && formData.cantidadLitros > 0 && (
+                    <p className="text-[11px] text-amber-900 font-medium tabular-nums">
+                      Total sulfuroso añadido:{' '}
+                      <strong>
+                        {(
+                          Number(formData.sulfitadoMlL.replace(',', '.')) * formData.cantidadLitros
+                        ).toLocaleString('es-ES', { maximumFractionDigits: 1 })}{' '}
+                        ml
+                      </strong>{' '}
+                      (
+                      {(
+                        (Number(formData.sulfitadoMlL.replace(',', '.')) * formData.cantidadLitros) /
+                        1000
+                      ).toFixed(3)}{' '}
+                      L) en {formData.cantidadLitros.toLocaleString('es-ES')} L
+                    </p>
+                  )}
                 </div>
               )}
 
-              {/* If Correcciones is selected: Detalle de corrección */}
+              {/* Legacy Correcciones display if editing historical record */}
               {formData.operacionRealizada === 'Correcciones' && (
                 <div className="p-3.5 bg-indigo-50 border border-indigo-200 rounded-xl">
                   <label htmlFor="elab-correccion" className="block font-medium text-indigo-950 text-xs mb-1">
@@ -1165,7 +1696,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                       id="elab-litros"
                       type="number"
                       required
-                      readOnly={!editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length > 1}
+                      readOnly={
+                        formData.operacionRealizada === 'Ensamblaje / Coupage' ||
+                        (!editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length > 1)
+                      }
                       value={formData.cantidadLitros}
                       onChange={(e) => {
                         const val = Number(e.target.value);
@@ -1192,7 +1726,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                         }
                       }}
                       className={`w-full px-3 py-2 border border-stone-300 rounded-xl pr-8 font-semibold ${
-                        !editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length > 1
+                        formData.operacionRealizada === 'Ensamblaje / Coupage' ||
+                        (!editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length > 1)
                           ? 'bg-stone-100 text-stone-700'
                           : ''
                       }`}
@@ -1231,7 +1766,9 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                     }}
                     className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
                   >
-                    <option value="merma_limpieza">Merma / Desborre</option>
+                    {editingElaboracion?.destinoTipo === 'merma_limpieza' && (
+                      <option value="merma_limpieza">Merma / Desborre (anterior)</option>
+                    )}
                     <option value="mismo_deposito">Mismo Depósito (Tratamiento en tanque)</option>
                     <option value="deposito">Otro Depósito (Trasiego)</option>
                     <option value="embotellado">Salida a Embotellado</option>
