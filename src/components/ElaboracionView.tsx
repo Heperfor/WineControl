@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
+  Ban,
   Droplet,
   Edit2,
   Plus,
@@ -29,6 +31,12 @@ import {
   estimateBagazoDescubeKg,
   parseBagazoKgFromObservaciones,
 } from '../utils/appccAutomation';
+import {
+  TankReplaySnapshot,
+  cleanTankLiters,
+  normalizeVarietyPercentages,
+  replayWineryHistory,
+} from '../utils/tankHistory';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 
 const OPERACIONES_ENOLOGICAS: OperacionElaboracion[] = [
@@ -158,144 +166,72 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
   >([]);
   const [mezclaComponentes, setMezclaComponentes] = useState<MezclaComponenteItem[]>([]);
 
+  const formatLitersEs = (value: number): string =>
+    (Math.round(value * 100) / 100).toLocaleString('es-ES', {
+      maximumFractionDigits: 2,
+    });
+
+  const getReplayAtDate = (
+    targetDate: string,
+    excludeElabId?: string
+  ): Map<string, TankReplaySnapshot> => {
+    const refDate = targetDate || getLocalIsoDate();
+    return replayWineryHistory(depositos, entradasUva, elaboraciones, embotellados, {
+      upToDate: refDate,
+      excludeElaboracionId: excludeElabId,
+    }).snapshots;
+  };
+
+  const formSnapshotsAtDate = useMemo(
+    () =>
+      replayWineryHistory(depositos, entradasUva, elaboraciones, embotellados, {
+        upToDate: formData.fecha || getLocalIsoDate(),
+        excludeElaboracionId: editingElaboracion?.id,
+      }).snapshots,
+    [depositos, entradasUva, elaboraciones, embotellados, formData.fecha, editingElaboracion?.id]
+  );
+
   const getTankCurrentMetadata = (
     depId: string,
-    targetDate?: string
+    targetDate?: string,
+    excludeElabId?: string,
+    precomputedSnapshots?: Map<string, TankReplaySnapshot>
   ): {
+    litros: number;
     tipoVino: TipoVino;
     anada: number;
     gradoAlcoholico: number;
     identificacionVino: string;
     porcentajesVariedades: Array<{ variedad: string; porcentaje: number }>;
+    hasRealVarieties: boolean;
   } => {
-    const depObj = depositos.find((d) => d.id === depId);
     const refDate = targetDate || getLocalIsoDate();
     const fallbackYear = Number(refDate.slice(0, 4)) || new Date().getFullYear();
+    const snapshots =
+      precomputedSnapshots || getReplayAtDate(refDate, excludeElabId);
+    const snap = snapshots.get(depId);
+    const depObj = depositos.find((d) => d.id === depId);
 
-    type MetaEvent = {
-      fecha: string;
-      fechaRegistro: string;
-      priority: number;
-      tipoVino?: TipoVino;
-      anada?: number;
-      gradoAlcoholico?: number;
-      identificacionVino?: string;
-      variedades?: Array<{ variedad: string; porcentaje: number }>;
-    };
-
-    const incomingEvents: MetaEvent[] = [];
-
-    elaboraciones.forEach((el) => {
-      const mix = (el.mezclaComponentes || []).filter(
-        (c) => Boolean(c.depositoId) && Number(c.litros) > 0
-      );
-      const isMixTarget =
-        mix.length > 0 &&
-        (el.destinoTipo === 'deposito' && el.depositoDestinoId
-          ? el.depositoDestinoId === depId
-          : el.depositoOrigenId === depId);
-      const isTransferIn = el.destinoTipo === 'deposito' && el.depositoDestinoId === depId;
-      const isSameTankOp = el.destinoTipo === 'mismo_deposito' && el.depositoOrigenId === depId;
-
-      if (isMixTarget || isTransferIn || isSameTankOp) {
-        incomingEvents.push({
-          fecha: el.fecha || '',
-          fechaRegistro: el.fechaRegistro || '',
-          priority: isTransferIn || isMixTarget ? 2 : 1,
-          tipoVino: el.tipoVino,
-          anada: el.anada,
-          gradoAlcoholico: el.gradoAlcoholico,
-          identificacionVino: el.identificacionVino?.trim() || undefined,
-          variedades:
-            el.porcentajesVariedades && el.porcentajesVariedades.length > 0
-              ? el.porcentajesVariedades
-              : undefined,
-        });
-      }
-    });
-
-    entradasUva.forEach((ent) => {
-      if (ent.depositoDestinoId === depId) {
-        const totalKg = ent.kgTotales || ent.desgloseVariedades.reduce((s, v) => s + v.kg, 0) || 1;
-        const vars =
-          ent.desgloseVariedades && ent.desgloseVariedades.length > 0
-            ? ent.desgloseVariedades.map((v) => ({
-                variedad: v.variedad,
-                porcentaje: Math.round((v.kg / totalKg) * 100),
-              }))
-            : undefined;
-        incomingEvents.push({
-          fecha: ent.fecha || '',
-          fechaRegistro: ent.fechaRegistro || '',
-          priority: 2,
-          tipoVino: ent.tipoVino,
-          anada: ent.anada,
-          gradoAlcoholico: ent.gradoBaboBaume,
-          identificacionVino: ent.identificacionVino?.trim() || undefined,
-          variedades: vars,
-        });
-      }
-    });
-
-    const sortDesc = (a: MetaEvent, b: MetaEvent) => {
-      const fCmp = b.fecha.localeCompare(a.fecha);
-      if (fCmp !== 0) return fCmp;
-      const rCmp = b.fechaRegistro.localeCompare(a.fechaRegistro);
-      if (rCmp !== 0) return rCmp;
-      return b.priority - a.priority;
-    };
-
-    const sortedAll = [...incomingEvents].sort(sortDesc);
-    const upToDate = sortedAll.filter((ev) => !ev.fecha || ev.fecha <= refDate);
-    let ordered = upToDate.length > 0 ? upToDate : sortedAll;
-
-    if (ordered.length === 0) {
-      ordered = elaboraciones
-        .filter((el) => el.depositoOrigenId === depId)
-        .map((el) => ({
-          fecha: el.fecha || '',
-          fechaRegistro: el.fechaRegistro || '',
-          priority: 0,
-          tipoVino: el.tipoVino,
-          anada: el.anada,
-          gradoAlcoholico: el.gradoAlcoholico,
-          identificacionVino: el.identificacionVino?.trim() || undefined,
-          variedades:
-            el.porcentajesVariedades && el.porcentajesVariedades.length > 0
-              ? el.porcentajesVariedades
-              : undefined,
-        }))
-        .sort(sortDesc);
-    }
-
-    const latestVars =
-      depObj && Number(depObj.litrosActuales) > 0 && depObj.variedades.length > 0
-        ? depObj.variedades.map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }))
-        : ordered.find((ev) => ev.variedades && ev.variedades.length > 0)?.variedades || [
-            { variedad: VARIEDADES_PREDEFINIDAS[0], porcentaje: 100 },
-          ];
-
-    const latestWineId =
-      depObj?.vinoNombre?.trim() ||
-      ordered.find((ev) => Boolean(ev.identificacionVino))?.identificacionVino ||
-      '';
-
-    const latestTipo =
-      ordered.find((ev) => Boolean(ev.tipoVino))?.tipoVino ||
-      inferTipoVinoFromVarieties(latestVars, latestWineId);
-
-    const latestAnada =
-      ordered.find((ev) => Boolean(ev.anada))?.anada || depObj?.anoCosecha || fallbackYear;
-
-    const latestGrado =
-      ordered.find((ev) => ev.gradoAlcoholico !== undefined)?.gradoAlcoholico ?? 12.5;
+    const hasRealVars = Boolean(snap && snap.litros > 0 && snap.variedades.length > 0);
+    const pctVars = hasRealVars
+      ? snap!.variedades.map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }))
+      : [{ variedad: VARIEDADES_PREDEFINIDAS[0], porcentaje: 100 }];
+    const wineId = snap && snap.litros > 0 ? snap.identificacionVino || '' : '';
+    const tipoVino: TipoVino =
+      snap && snap.litros > 0 && snap.tipoVino
+        ? snap.tipoVino
+        : hasRealVars
+        ? inferTipoVinoFromVarieties(pctVars, wineId)
+        : 'Blanco';
 
     return {
-      tipoVino: latestTipo,
-      anada: latestAnada,
-      gradoAlcoholico: latestGrado,
-      identificacionVino: latestWineId,
-      porcentajesVariedades: latestVars,
+      litros: cleanTankLiters(snap?.litros || 0),
+      tipoVino,
+      anada: snap?.anada || depObj?.anoCosecha || fallbackYear,
+      gradoAlcoholico: snap?.gradoAlcoholico ?? 12.5,
+      identificacionVino: wineId,
+      porcentajesVariedades: pctVars,
+      hasRealVarieties: hasRealVars,
     };
   };
 
@@ -307,69 +243,22 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     [depositos]
   );
 
-  const getTankLitersAtDate = (dep: Deposito, targetDate: string): number => {
-    const refDate = targetDate || getLocalIsoDate();
-    let liters = Number(dep.litrosActuales) || 0;
-
-    entradasUva.forEach((ent) => {
-      if ((ent.fecha || '') > refDate && ent.depositoDestinoId === dep.id) {
-        const added =
-          Number(ent.litrosMosto) || Math.round((Number(ent.kgTotales) || 0) * 0.68);
-        liters -= added;
-      }
-    });
-
-    elaboraciones.forEach((el) => {
-      if ((el.fecha || '') <= refDate) return;
-      const mix = (el.mezclaComponentes || []).filter(
-        (c) => Boolean(c.depositoId) && Number(c.litros) > 0
-      );
-      if (mix.length > 0) {
-        const targetId =
-          el.destinoTipo === 'deposito' && el.depositoDestinoId
-            ? el.depositoDestinoId
-            : el.depositoOrigenId;
-        const totalMix = mix.reduce((s, c) => s + Number(c.litros), 0);
-        const outHere = mix
-          .filter((c) => c.depositoId === dep.id)
-          .reduce((s, c) => s + Number(c.litros), 0);
-        const inHere = dep.id === targetId ? totalMix : 0;
-        const mermaHere =
-          dep.id === el.depositoOrigenId ? Math.max(0, Number(el.mermaLitros) || 0) : 0;
-        liters -= inHere - outHere - mermaHere;
-        return;
-      }
-
-      const isTransferOut =
-        el.destinoTipo === 'deposito' &&
-        Boolean(el.depositoDestinoId) &&
-        el.depositoDestinoId !== el.depositoOrigenId;
-      const isLegacyLoss = el.destinoTipo === 'merma_limpieza';
-      const mermaOut = isLegacyLoss ? 0 : Math.max(0, Number(el.mermaLitros) || 0);
-      if (el.depositoOrigenId === dep.id) {
-        liters +=
-          (isTransferOut || isLegacyLoss ? Number(el.cantidadLitros) || 0 : 0) + mermaOut;
-      }
-      if (isTransferOut && el.depositoDestinoId === dep.id) {
-        liters -= Number(el.cantidadLitros) || 0;
-      }
-    });
-
-    embotellados.forEach((emb) => {
-      if ((emb.fecha || '') > refDate && emb.depositoProcedenciaId === dep.id) {
-        liters += Number(emb.cantidadLitros) || 0;
-      }
-    });
-
-    const rounded = Math.round(liters * 10) / 10;
-    const cap = Number(dep.capacidadLitros) || 0;
-    return cap > 0 ? Math.min(cap, Math.max(0, rounded)) : Math.max(0, rounded);
+  const getTankLitersAtDate = (
+    dep: Deposito,
+    targetDate: string,
+    precomputedSnapshots?: Map<string, TankReplaySnapshot>
+  ): number => {
+    const snapshots =
+      precomputedSnapshots ||
+      (targetDate === formData.fecha ? formSnapshotsAtDate : getReplayAtDate(targetDate, editingElaboracion?.id));
+    return cleanTankLiters(snapshots.get(dep.id)?.litros || 0);
   };
 
   const computeBlendVarietiesAndTipo = (
     components: MezclaComponenteItem[],
     fallbackVars: Array<{ variedad: string; porcentaje: number }>,
-    fallbackTipo: TipoVino
+    fallbackTipo: TipoVino,
+    snapshots: Map<string, TankReplaySnapshot> = formSnapshotsAtDate
   ): {
     porcentajesVariedades: Array<{ variedad: string; porcentaje: number }>;
     tipoVino: TipoVino;
@@ -380,10 +269,10 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     }
     const varLitersMap = new Map<string, number>();
     valid.forEach((comp) => {
-      const depObj = depositos.find((d) => d.id === comp.depositoId);
+      const snap = snapshots.get(comp.depositoId);
       const compVars =
-        depObj && depObj.variedades.length > 0
-          ? depObj.variedades.map((v) => ({
+        snap && snap.litros > 0 && snap.variedades.length > 0
+          ? snap.variedades.map((v) => ({
               variedad: v.variedad,
               weight: Number(v.litros) || Number(v.porcentaje) || 0,
             }))
@@ -400,29 +289,54 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     if (totalVarL <= 0) {
       return { porcentajesVariedades: fallbackVars, tipoVino: fallbackTipo };
     }
-    const pcts = Array.from(varLitersMap.entries())
-      .map(([variedad, l]) => ({
+    const pcts = normalizeVarietyPercentages(
+      Array.from(varLitersMap.entries()).map(([variedad, litros]) => ({
         variedad,
-        porcentaje: Math.max(1, Math.round((l / totalVarL) * 100)),
+        litros,
+        porcentaje: 0,
       }))
-      .sort((a, b) => b.porcentaje - a.porcentaje);
+    ).map((v) => ({ variedad: v.variedad, porcentaje: v.porcentaje }));
     return {
       porcentajesVariedades: pcts,
       tipoVino: inferTipoVinoFromVarieties(pcts),
     };
   };
 
-  const getFirstOtherTankId = (origenId: string, excludeIds: string[] = []): string => {
+  const getFirstOtherTankId = (
+    origenId: string,
+    excludeIds: string[] = [],
+    preferredSnapshots?: Map<string, TankReplaySnapshot>
+  ): string => {
+    const snaps = preferredSnapshots || formSnapshotsAtDate;
     const candidate =
       sortedDepositos.find(
         (d) =>
           d.id !== origenId &&
           !excludeIds.includes(d.id) &&
-          (Number(d.capacidadLitros) || 0) > (Number(d.litrosActuales) || 0)
+          (Number(d.capacidadLitros) || 0) > cleanTankLiters(snaps.get(d.id)?.litros ?? d.litrosActuales)
       ) ||
       sortedDepositos.find((d) => d.id !== origenId && !excludeIds.includes(d.id)) ||
       sortedDepositos.find((d) => d.id !== origenId);
     return candidate?.id || '';
+  };
+
+  const getSuggestedBlendPartnerId = (
+    origenId: string,
+    origenTipo: TipoVino | undefined,
+    snaps: Map<string, TankReplaySnapshot>
+  ): string => {
+    const sameTypeWithWine = sortedDepositos.find((d) => {
+      if (d.id === origenId) return false;
+      const snap = snaps.get(d.id);
+      return Boolean(snap && snap.litros > 0 && origenTipo && snap.tipoVino === origenTipo);
+    });
+    if (sameTypeWithWine) return sameTypeWithWine.id;
+    const anyWithWine = sortedDepositos.find((d) => {
+      if (d.id === origenId) return false;
+      const snap = snaps.get(d.id);
+      return Boolean(snap && snap.litros > 0);
+    });
+    return anyWithWine?.id || getFirstOtherTankId(origenId, [], snaps);
   };
 
   // Regularize filter dropdowns cleanly when entries or tanks are removed
@@ -473,12 +387,16 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     setFormError(null);
     setEditingElaboracion(null);
     const chosenDepId = depId || selectedDepositoFilter || sortedDepositos[0]?.id || '1';
-    const depObj = depositos.find((d) => d.id === chosenDepId);
     const today = getLocalIsoDate();
-    const meta = getTankCurrentMetadata(chosenDepId, today);
-    const initialLitros = depObj ? getTankLitersAtDate(depObj, today) : 0;
-    const defaultLitros = initialLitros > 0 ? initialLitros : Number(depObj?.litrosActuales) || 1000;
-    const firstDestId = getFirstOtherTankId(chosenDepId);
+    const todaySnaps = getReplayAtDate(today);
+    const meta = getTankCurrentMetadata(chosenDepId, today, undefined, todaySnaps);
+    const defaultLitros = meta.litros;
+    const firstDestId = getFirstOtherTankId(chosenDepId, [], todaySnaps);
+    const blendPartnerId = getSuggestedBlendPartnerId(
+      chosenDepId,
+      meta.hasRealVarieties ? meta.tipoVino : undefined,
+      todaySnaps
+    );
 
     setFormData({
       fecha: today,
@@ -510,7 +428,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     ]);
     setMezclaComponentes([
       { depositoId: chosenDepId, litros: defaultLitros },
-      ...(firstDestId ? [{ depositoId: firstDestId, litros: 0 }] : []),
+      ...(blendPartnerId ? [{ depositoId: blendPartnerId, litros: 0 }] : []),
     ]);
     setIsModalOpen(true);
   };
@@ -519,14 +437,14 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     setFormError(null);
     setEditingElaboracion(elab);
     const parsedBagazo = parseBagazoKgFromObservaciones(elab.observaciones);
-    const origenDep = depositos.find((d) => d.id === elab.depositoOrigenId);
-    const origenMeta = getTankCurrentMetadata(elab.depositoOrigenId, elab.fecha);
+    const editSnaps = getReplayAtDate(elab.fecha, elab.id);
+    const origenMeta = getTankCurrentMetadata(elab.depositoOrigenId, elab.fecha, elab.id, editSnaps);
     const hasMix = Boolean(elab.mezclaComponentes && elab.mezclaComponentes.length > 0);
     const validDestId =
       elab.destinoTipo === 'deposito'
         ? elab.depositoDestinoId && (hasMix || elab.depositoDestinoId !== elab.depositoOrigenId)
           ? elab.depositoDestinoId
-          : getFirstOtherTankId(elab.depositoOrigenId)
+          : getFirstOtherTankId(elab.depositoOrigenId, [], editSnaps)
         : elab.depositoDestinoId || elab.depositoOrigenId;
     const existingMerma = Number(elab.mermaLitros) || 0;
 
@@ -546,7 +464,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
       sulfitadoConcentracion: elab.sulfitadoConcentracion || '',
       cantidadSulfitado: elab.cantidadSulfitado || '',
       detalleCorreccion: elab.detalleCorreccion || '',
-      identificacionVino: elab.identificacionVino || origenDep?.vinoNombre || origenMeta.identificacionVino || '',
+      identificacionVino: elab.identificacionVino || origenMeta.identificacionVino || '',
       observaciones: stripBagazoTag(elab.observaciones),
       bagazoKg:
         parsedBagazo ??
@@ -563,15 +481,18 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
   };
 
   const handleOrigenChange = (depId: string) => {
-    const depObj = depositos.find((d) => d.id === depId);
-    const meta = getTankCurrentMetadata(depId, formData.fecha);
-    const litersAtDate = depObj ? getTankLitersAtDate(depObj, formData.fecha) : formData.cantidadLitros;
-    const nextLitros = litersAtDate > 0 ? litersAtDate : Number(depObj?.litrosActuales) || 0;
+    const meta = getTankCurrentMetadata(
+      depId,
+      formData.fecha,
+      editingElaboracion?.id,
+      formSnapshotsAtDate
+    );
+    const nextLitros = meta.litros;
     const nextWineId = meta.identificacionVino;
     const nextDestId =
       formData.depositoDestinoId && formData.depositoDestinoId !== depId
         ? formData.depositoDestinoId
-        : getFirstOtherTankId(depId);
+        : getFirstOtherTankId(depId, [], formSnapshotsAtDate);
 
     setFormData((prev) => ({
       ...prev,
@@ -597,7 +518,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
           depositoDestinoId:
             item.depositoDestinoId && item.depositoDestinoId !== depId
               ? item.depositoDestinoId
-              : getFirstOtherTankId(depId),
+              : getFirstOtherTankId(depId, [], formSnapshotsAtDate),
           cantidadLitros: idx === 0 && prev.length <= 1 ? nextLitros : item.cantidadLitros,
           identificacionVino: prev.length <= 1 ? nextWineId : item.identificacionVino || nextWineId,
         }))
@@ -605,19 +526,63 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     }
   };
 
+  const handleFechaChange = (nextFecha: string) => {
+    const nextSnaps = getReplayAtDate(nextFecha, editingElaboracion?.id);
+    if (!editingElaboracion && formData.operacionRealizada === 'Ensamblaje / Coupage') {
+      const primaryComp =
+        mezclaComponentes.find((c) => c.depositoId && Number(c.litros) > 0) ||
+        mezclaComponentes[0];
+      const primaryMeta = primaryComp?.depositoId
+        ? getTankCurrentMetadata(primaryComp.depositoId, nextFecha, undefined, nextSnaps)
+        : null;
+      const blended = computeBlendVarietiesAndTipo(
+        mezclaComponentes,
+        primaryMeta?.porcentajesVariedades || formData.porcentajesVariedades,
+        primaryMeta?.tipoVino || formData.tipoVino,
+        nextSnaps
+      );
+      setFormData((prev) => ({
+        ...prev,
+        fecha: nextFecha,
+        porcentajesVariedades: blended.porcentajesVariedades,
+        tipoVino: blended.tipoVino,
+      }));
+      return;
+    }
+
+    if (!editingElaboracion && formData.depositoOrigenId) {
+      const meta = getTankCurrentMetadata(formData.depositoOrigenId, nextFecha, undefined, nextSnaps);
+      setFormData((prev) => ({
+        ...prev,
+        fecha: nextFecha,
+        porcentajesVariedades: meta.hasRealVarieties
+          ? meta.porcentajesVariedades
+          : prev.porcentajesVariedades,
+        tipoVino: meta.hasRealVarieties ? meta.tipoVino : prev.tipoVino,
+        anada: meta.hasRealVarieties ? meta.anada : prev.anada,
+        gradoAlcoholico: meta.hasRealVarieties ? meta.gradoAlcoholico : prev.gradoAlcoholico,
+        identificacionVino: meta.identificacionVino || prev.identificacionVino,
+      }));
+      return;
+    }
+
+    setFormData((prev) => ({ ...prev, fecha: nextFecha }));
+  };
+
   const handleAddDestinoRow = () => {
     const isMixOp = formData.operacionRealizada === 'Ensamblaje / Coupage';
     const usedIds = multiDestinos.map((d) => d.depositoDestinoId).filter(Boolean);
     const nextId = isMixOp
       ? sortedDepositos.find((d) => !usedIds.includes(d.id))?.id || sortedDepositos[0]?.id || ''
-      : getFirstOtherTankId(formData.depositoOrigenId, usedIds);
+      : getFirstOtherTankId(formData.depositoOrigenId, usedIds, formSnapshotsAtDate);
+    const origSnapLiters = cleanTankLiters(
+      formSnapshotsAtDate.get(formData.depositoOrigenId)?.litros || 0
+    );
     const totalAvailable = isMixOp
       ? mezclaComponentes.reduce((s, c) => s + (Number(c.litros) || 0), 0)
-      : Number(depositos.find((d) => d.id === formData.depositoOrigenId)?.litrosActuales) ||
-        formData.cantidadLitros ||
-        0;
+      : origSnapLiters;
     const assignedSoFar = multiDestinos.reduce((sum, d) => sum + (Number(d.cantidadLitros) || 0), 0);
-    const remaining = Math.max(0, totalAvailable - assignedSoFar);
+    const remaining = Math.max(0, Math.round((totalAvailable - assignedSoFar) * 100) / 100);
 
     const nextRows = [
       ...multiDestinos,
@@ -647,17 +612,19 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
   const handleSplitDestinosEqually = () => {
     if (multiDestinos.length === 0) return;
     const isMixOp = formData.operacionRealizada === 'Ensamblaje / Coupage';
-    const origenDep = depositos.find((d) => d.id === formData.depositoOrigenId);
+    const origSnapLiters = cleanTankLiters(
+      formSnapshotsAtDate.get(formData.depositoOrigenId)?.litros || 0
+    );
     const totalToSplit = isMixOp
       ? mezclaComponentes.reduce((s, c) => s + (Number(c.litros) || 0), 0)
-      : (Number(origenDep?.litrosActuales) || 0) > 0
-      ? Number(origenDep?.litrosActuales)
+      : origSnapLiters > 0
+      ? origSnapLiters
       : formData.cantidadLitros;
     if (totalToSplit <= 0) return;
 
     const count = multiDestinos.length;
     const perTank = Math.floor(totalToSplit / count);
-    const remainder = totalToSplit - perTank * count;
+    const remainder = Math.round((totalToSplit - perTank * count) * 100) / 100;
     const nextRows = multiDestinos.map((item, idx) => ({
       ...item,
       cantidadLitros: perTank + (idx === 0 ? remainder : 0),
@@ -676,12 +643,18 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
         : nextMix.find((r) => Boolean(r.depositoId));
     const effectiveOrigenId = primaryComp?.depositoId || formData.depositoOrigenId;
     const primaryMeta = primaryComp?.depositoId
-      ? getTankCurrentMetadata(primaryComp.depositoId, formData.fecha)
+      ? getTankCurrentMetadata(
+          primaryComp.depositoId,
+          formData.fecha,
+          editingElaboracion?.id,
+          formSnapshotsAtDate
+        )
       : null;
     const blended = computeBlendVarietiesAndTipo(
       nextMix,
-      formData.porcentajesVariedades,
-      primaryMeta?.tipoVino || formData.tipoVino
+      primaryMeta?.porcentajesVariedades || formData.porcentajesVariedades,
+      primaryMeta?.tipoVino || formData.tipoVino,
+      formSnapshotsAtDate
     );
 
     setFormData((prev) => ({
@@ -707,12 +680,20 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     const usedIds = mezclaComponentes.map((c) => c.depositoId).filter(Boolean);
     const nextCandidate =
       sortedDepositos.find(
-        (d) => !usedIds.includes(d.id) && getTankLitersAtDate(d, formData.fecha) > 0
+        (d) =>
+          !usedIds.includes(d.id) &&
+          getTankLitersAtDate(d, formData.fecha, formSnapshotsAtDate) > 0 &&
+          formSnapshotsAtDate.get(d.id)?.tipoVino === formData.tipoVino
+      ) ||
+      sortedDepositos.find(
+        (d) =>
+          !usedIds.includes(d.id) &&
+          getTankLitersAtDate(d, formData.fecha, formSnapshotsAtDate) > 0
       ) ||
       sortedDepositos.find((d) => !usedIds.includes(d.id)) ||
       sortedDepositos[0];
     if (!nextCandidate) return;
-    const defaultLiters = getTankLitersAtDate(nextCandidate, formData.fecha);
+    const defaultLiters = getTankLitersAtDate(nextCandidate, formData.fecha, formSnapshotsAtDate);
     syncMixUpdates(
       [
         ...mezclaComponentes,
@@ -726,6 +707,178 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
     if (mezclaComponentes.length <= 1) return;
     syncMixUpdates(mezclaComponentes.filter((_, i) => i !== idx), true);
   };
+
+  // Real-time volume validation: amber unused-liters warnings + hard blocking errors when exceeding tank stock
+  const volumeValidation = useMemo(() => {
+    const blockingErrors: string[] = [];
+    const warnings: string[] = [];
+    const isPastaEntry = formData.operacionRealizada === 'Encubado pasta (Despalillado)';
+    const isMixMode = formData.operacionRealizada === 'Ensamblaje / Coupage';
+    const isLegacyLoss = formData.destinoTipo === 'merma_limpieza';
+    const mermaOut =
+      formData.tieneMerma && !isLegacyLoss
+        ? Math.max(0, Number(formData.mermaLitros) || 0)
+        : 0;
+
+    let hasBlancoTintoMix = false;
+
+    const tankLabel = (depId: string): string => {
+      const d = depositos.find((x) => x.id === depId);
+      return d ? `${d.codigo} - ${d.nombre}` : depId;
+    };
+
+    if (isPastaEntry) {
+      return { blockingErrors, warnings, hasBlancoTintoMix };
+    }
+
+    if (isMixMode) {
+      const validMix = mezclaComponentes.filter(
+        (c) => Boolean(c.depositoId) && Number(c.litros) > 0
+      );
+      const drawnByTank = new Map<string, number>();
+      const typesPresent = new Set<TipoVino>();
+      validMix.forEach((c) => {
+        drawnByTank.set(
+          c.depositoId,
+          cleanTankLiters((drawnByTank.get(c.depositoId) || 0) + Number(c.litros))
+        );
+        const snap = formSnapshotsAtDate.get(c.depositoId);
+        if (snap && snap.litros > 0 && snap.tipoVino) {
+          typesPresent.add(snap.tipoVino);
+        }
+      });
+      hasBlancoTintoMix = typesPresent.has('Blanco') && typesPresent.has('Tinto');
+
+      if (mermaOut > 0) {
+        const mermaTankId = validMix[0]?.depositoId || formData.depositoOrigenId;
+        if (mermaTankId) {
+          drawnByTank.set(
+            mermaTankId,
+            cleanTankLiters((drawnByTank.get(mermaTankId) || 0) + mermaOut)
+          );
+        }
+      }
+
+      drawnByTank.forEach((drawn, tankId) => {
+        const avail = cleanTankLiters(formSnapshotsAtDate.get(tankId)?.litros || 0);
+        if (avail <= 0.01 && drawn > 0.01) {
+          blockingErrors.push(
+            `El depósito ${tankLabel(tankId)} está vacío (0 L) en la fecha ${formData.fecha}. No se pueden extraer ${formatLitersEs(drawn)} L.`
+          );
+        } else if (drawn > avail + 0.01) {
+          blockingErrors.push(
+            `El depósito ${tankLabel(tankId)} solo dispone de ${formatLitersEs(avail)} L en esta fecha, pero indicas ${formatLitersEs(drawn)} L (exceso de ${formatLitersEs(drawn - avail)} L).`
+          );
+        } else if (avail > 0.01 && avail - drawn > 0.01) {
+          warnings.push(
+            `Quedan ${formatLitersEs(avail - drawn)} L sin usar en el depósito ${tankLabel(tankId)} (disponibles: ${formatLitersEs(avail)} L · utilizados: ${formatLitersEs(drawn)} L).`
+          );
+        }
+      });
+
+      if (formData.destinoTipo === 'deposito' && !editingElaboracion) {
+        const totalMix = validMix.reduce((sum, c) => sum + Number(c.litros), 0);
+        const totalAssigned = multiDestinos
+          .filter((d) => Boolean(d.depositoDestinoId) && Number(d.cantidadLitros) > 0)
+          .reduce((sum, d) => sum + Number(d.cantidadLitros), 0);
+        if (totalMix > 0.01 && totalAssigned > totalMix + 0.01) {
+          blockingErrors.push(
+            `Los litros asignados a destino (${formatLitersEs(totalAssigned)} L) superan el total de la mezcla (${formatLitersEs(totalMix)} L) en ${formatLitersEs(totalAssigned - totalMix)} L.`
+          );
+        } else if (totalMix > 0.01 && totalMix - totalAssigned > 0.01) {
+          warnings.push(
+            `Quedan ${formatLitersEs(totalMix - totalAssigned)} L de la mezcla sin asignar a ningún depósito destino.`
+          );
+        }
+      }
+
+      return { blockingErrors, warnings, hasBlancoTintoMix };
+    }
+
+    // Standard single-origin mode
+    const originId = formData.depositoOrigenId;
+    if (!originId) return { blockingErrors, warnings, hasBlancoTintoMix };
+    const avail = cleanTankLiters(formSnapshotsAtDate.get(originId)?.litros || 0);
+    const qty = Math.max(0, Number(formData.cantidadLitros) || 0);
+
+    if (formData.destinoTipo === 'deposito' && !editingElaboracion) {
+      const totalDest = multiDestinos
+        .filter(
+          (d) =>
+            Boolean(d.depositoDestinoId) &&
+            d.depositoDestinoId !== originId &&
+            Number(d.cantidadLitros) > 0
+        )
+        .reduce((sum, d) => sum + Number(d.cantidadLitros), 0);
+      const usedOut = cleanTankLiters(totalDest + mermaOut);
+
+      if (avail <= 0.01 && usedOut > 0.01) {
+        blockingErrors.push(
+          `El depósito ${tankLabel(originId)} está vacío (0 L) en la fecha ${formData.fecha}. No se pueden mover ${formatLitersEs(usedOut)} L.`
+        );
+      } else if (usedOut > avail + 0.01) {
+        blockingErrors.push(
+          `El depósito ${tankLabel(originId)} solo dispone de ${formatLitersEs(avail)} L en esta fecha, pero intentas sacar ${formatLitersEs(usedOut)} L (exceso de ${formatLitersEs(usedOut - avail)} L).`
+        );
+      } else if (avail > 0.01 && usedOut > 0.01 && avail - usedOut > 0.01) {
+        warnings.push(
+          `Quedan ${formatLitersEs(avail - usedOut)} L sin usar en el depósito ${tankLabel(originId)} (disponibles: ${formatLitersEs(avail)} L · utilizados: ${formatLitersEs(usedOut)} L).`
+        );
+      }
+    } else if (formData.destinoTipo === 'mismo_deposito') {
+      if (avail <= 0.01 && (qty > 0.01 || mermaOut > 0.01)) {
+        blockingErrors.push(
+          `El depósito ${tankLabel(originId)} está vacío (0 L) en la fecha ${formData.fecha}.`
+        );
+      } else {
+        if (qty > avail + 0.01) {
+          blockingErrors.push(
+            `El depósito ${tankLabel(originId)} solo dispone de ${formatLitersEs(avail)} L en esta fecha, pero indicas ${formatLitersEs(qty)} L (exceso de ${formatLitersEs(qty - avail)} L).`
+          );
+        }
+        if (mermaOut > avail + 0.01) {
+          blockingErrors.push(
+            `La merma (${formatLitersEs(mermaOut)} L) supera el contenido disponible del depósito ${tankLabel(originId)} (${formatLitersEs(avail)} L).`
+          );
+        }
+        if (
+          blockingErrors.length === 0 &&
+          avail > 0.01 &&
+          qty > 0.01 &&
+          avail - qty > 0.01
+        ) {
+          warnings.push(
+            `Quedan ${formatLitersEs(avail - qty)} L sin usar en el depósito ${tankLabel(originId)} (disponibles: ${formatLitersEs(avail)} L · aplicados: ${formatLitersEs(qty)} L).`
+          );
+        }
+      }
+    } else {
+      // embotellado, edit-mode deposito transfer, or legacy merma_limpieza
+      const usedOut = cleanTankLiters(qty + (isLegacyLoss ? 0 : mermaOut));
+      if (avail <= 0.01 && usedOut > 0.01) {
+        blockingErrors.push(
+          `El depósito ${tankLabel(originId)} está vacío (0 L) en la fecha ${formData.fecha}.`
+        );
+      } else if (usedOut > avail + 0.01) {
+        blockingErrors.push(
+          `El depósito ${tankLabel(originId)} solo dispone de ${formatLitersEs(avail)} L en esta fecha, pero intentas utilizar ${formatLitersEs(usedOut)} L (exceso de ${formatLitersEs(usedOut - avail)} L).`
+        );
+      } else if (avail > 0.01 && usedOut > 0.01 && avail - usedOut > 0.01) {
+        warnings.push(
+          `Quedan ${formatLitersEs(avail - usedOut)} L sin usar en el depósito ${tankLabel(originId)} (disponibles: ${formatLitersEs(avail)} L · utilizados: ${formatLitersEs(usedOut)} L).`
+        );
+      }
+    }
+
+    return { blockingErrors, warnings, hasBlancoTintoMix };
+  }, [
+    formData,
+    mezclaComponentes,
+    multiDestinos,
+    formSnapshotsAtDate,
+    depositos,
+    editingElaboracion,
+  ]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -750,6 +903,11 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
 
     if (formData.tieneMerma && !(Number(formData.mermaLitros) > 0)) {
       setFormError('Introduce los litros perdidos por merma (mayores que 0).');
+      return;
+    }
+
+    if (volumeValidation.blockingErrors.length > 0) {
+      setFormError(volumeValidation.blockingErrors[0]);
       return;
     }
 
@@ -1379,7 +1537,7 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                     type="date"
                     required
                     value={formData.fecha}
-                    onChange={(e) => setFormData({ ...formData, fecha: e.target.value })}
+                    onChange={(e) => handleFechaChange(e.target.value)}
                     className="w-full px-3 py-2 border border-stone-300 rounded-xl"
                   />
                 </div>
@@ -1400,14 +1558,35 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                       className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white font-medium"
                     >
                       {sortedDepositos.map((d) => {
-                        const litrosEnFecha = getTankLitersAtDate(d, formData.fecha);
+                        const litrosEnFecha = getTankLitersAtDate(d, formData.fecha, formSnapshotsAtDate);
                         return (
                           <option key={d.id} value={d.id}>
-                            {d.codigo} - {d.nombre} ({d.capacidadLitros.toLocaleString('es-ES')} L) [{litrosEnFecha.toLocaleString('es-ES')} L]
+                            {d.codigo} - {d.nombre} ({d.capacidadLitros.toLocaleString('es-ES')} L) [{formatLitersEs(litrosEnFecha)} L]
                           </option>
                         );
                       })}
                     </select>
+                    {(() => {
+                      const snap = formSnapshotsAtDate.get(formData.depositoOrigenId);
+                      if (!snap || snap.litros <= 0) {
+                        return (
+                          <p className="mt-1 text-[11px] text-amber-700 font-medium">
+                            Depósito vacío (0 L) en la fecha {formData.fecha}.
+                          </p>
+                        );
+                      }
+                      const varTxt =
+                        snap.variedades.length > 0
+                          ? snap.variedades.map((v) => `${v.variedad} ${v.porcentaje}%`).join(', ')
+                          : 'Sin variedades registradas';
+                      return (
+                        <p className="mt-1 text-[11px] text-stone-600 font-medium">
+                          En fecha: <strong className="text-stone-800">{varTxt}</strong>
+                          {snap.tipoVino ? ` · ${snap.tipoVino}` : ''}
+                          {snap.identificacionVino ? ` · ID ${snap.identificacionVino}` : ''}
+                        </p>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -1421,22 +1600,27 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   value={formData.operacionRealizada}
                   onChange={(e) => {
                     const nextOp = e.target.value as OperacionElaboracion;
+                    const wasMix = formData.operacionRealizada === 'Ensamblaje / Coupage';
+
                     if (nextOp === 'Ensamblaje / Coupage') {
-                      const origenDepObj = depositos.find((d) => d.id === formData.depositoOrigenId);
-                      const origLiters = origenDepObj
-                        ? getTankLitersAtDate(origenDepObj, formData.fecha)
-                        : formData.cantidadLitros;
-                      const secondId = getFirstOtherTankId(formData.depositoOrigenId);
-                      const secondDepObj = depositos.find((d) => d.id === secondId);
-                      const secondLiters = secondDepObj
-                        ? getTankLitersAtDate(secondDepObj, formData.fecha)
-                        : 0;
+                      const origMeta = getTankCurrentMetadata(
+                        formData.depositoOrigenId,
+                        formData.fecha,
+                        editingElaboracion?.id,
+                        formSnapshotsAtDate
+                      );
+                      const partnerId = getSuggestedBlendPartnerId(
+                        formData.depositoOrigenId,
+                        origMeta.hasRealVarieties ? origMeta.tipoVino : undefined,
+                        formSnapshotsAtDate
+                      );
+                      // Initialize partner with 0 L so switching to Ensamblaje never silently mixes another color
                       const initialMix: MezclaComponenteItem[] =
                         mezclaComponentes.length >= 2
                           ? mezclaComponentes
                           : [
-                              { depositoId: formData.depositoOrigenId, litros: origLiters },
-                              ...(secondId ? [{ depositoId: secondId, litros: secondLiters }] : []),
+                              { depositoId: formData.depositoOrigenId, litros: origMeta.litros },
+                              ...(partnerId ? [{ depositoId: partnerId, litros: 0 }] : []),
                             ];
                       setMezclaComponentes(initialMix);
                       const validInit = initialMix.filter((c) => Boolean(c.depositoId) && Number(c.litros) > 0);
@@ -1445,13 +1629,19 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                           ? [...validInit].sort((a, b) => Number(b.litros) - Number(a.litros))[0]
                           : initialMix[0];
                       const primaryMeta = primaryComp?.depositoId
-                        ? getTankCurrentMetadata(primaryComp.depositoId, formData.fecha)
+                        ? getTankCurrentMetadata(
+                            primaryComp.depositoId,
+                            formData.fecha,
+                            editingElaboracion?.id,
+                            formSnapshotsAtDate
+                          )
                         : null;
                       const totalMix = initialMix.reduce((s, c) => s + (Number(c.litros) || 0), 0);
                       const blended = computeBlendVarietiesAndTipo(
                         initialMix,
-                        formData.porcentajesVariedades,
-                        primaryMeta?.tipoVino || formData.tipoVino
+                        primaryMeta?.porcentajesVariedades || formData.porcentajesVariedades,
+                        primaryMeta?.tipoVino || formData.tipoVino,
+                        formSnapshotsAtDate
                       );
                       setFormData({
                         ...formData,
@@ -1471,6 +1661,49 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                       });
                       if (!editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length === 1) {
                         setMultiDestinos([{ ...multiDestinos[0], cantidadLitros: totalMix }]);
+                      }
+                      return;
+                    }
+
+                    // Leaving Ensamblaje / Coupage: always restore real varieties, wine type, and liters from origin tank
+                    if (wasMix) {
+                      const restoredMeta = getTankCurrentMetadata(
+                        formData.depositoOrigenId,
+                        formData.fecha,
+                        editingElaboracion?.id,
+                        formSnapshotsAtDate
+                      );
+                      setFormData({
+                        ...formData,
+                        operacionRealizada: nextOp,
+                        cantidadLitros: restoredMeta.litros,
+                        porcentajesVariedades: restoredMeta.porcentajesVariedades,
+                        tipoVino: restoredMeta.tipoVino,
+                        anada: restoredMeta.anada,
+                        gradoAlcoholico: restoredMeta.gradoAlcoholico,
+                        identificacionVino: restoredMeta.identificacionVino,
+                        bagazoKg:
+                          nextOp === 'Descube/Prensado'
+                            ? estimateBagazoDescubeKg(
+                                formData.depositoOrigenId,
+                                restoredMeta.litros,
+                                entradasUva,
+                                elaboraciones
+                              )
+                            : formData.bagazoKg,
+                      });
+                      if (!editingElaboracion && formData.destinoTipo === 'deposito' && multiDestinos.length === 1) {
+                        setMultiDestinos([
+                          {
+                            ...multiDestinos[0],
+                            depositoDestinoId:
+                              multiDestinos[0].depositoDestinoId !== formData.depositoOrigenId
+                                ? multiDestinos[0].depositoDestinoId
+                                : getFirstOtherTankId(formData.depositoOrigenId, [], formSnapshotsAtDate),
+                            cantidadLitros: restoredMeta.litros,
+                            identificacionVino: restoredMeta.identificacionVino,
+                          },
+                        ]);
                       }
                       return;
                     }
@@ -1590,12 +1823,14 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                             onChange={(e) => {
                               const newDepId = e.target.value;
                               const depObj = depositos.find((d) => d.id === newDepId);
-                              const dateLiters = depObj ? getTankLitersAtDate(depObj, formData.fecha) : 0;
+                              const dateLiters = depObj
+                                ? getTankLitersAtDate(depObj, formData.fecha, formSnapshotsAtDate)
+                                : 0;
                               const nextMix = mezclaComponentes.map((r, i) =>
                                 i === idx
                                   ? {
                                       depositoId: newDepId,
-                                      litros: r.litros > 0 ? r.litros : dateLiters,
+                                      litros: dateLiters,
                                     }
                                   : r
                               );
@@ -1604,14 +1839,34 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                             className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-medium"
                           >
                             {sortedDepositos.map((d) => {
-                              const litrosEnFecha = getTankLitersAtDate(d, formData.fecha);
+                              const litrosEnFecha = getTankLitersAtDate(d, formData.fecha, formSnapshotsAtDate);
                               return (
                                 <option key={d.id} value={d.id}>
-                                  {d.codigo} - {d.nombre} ({d.capacidadLitros.toLocaleString('es-ES')} L) [{litrosEnFecha.toLocaleString('es-ES')} L]
+                                  {d.codigo} - {d.nombre} ({d.capacidadLitros.toLocaleString('es-ES')} L) [{formatLitersEs(litrosEnFecha)} L]
                                 </option>
                               );
                             })}
                           </select>
+                          {(() => {
+                            const snap = formSnapshotsAtDate.get(comp.depositoId);
+                            if (!snap || snap.litros <= 0) {
+                              return (
+                                <p className="mt-0.5 text-[10px] text-amber-700">
+                                  Vacío en esta fecha (0 L)
+                                </p>
+                              );
+                            }
+                            const txt =
+                              snap.variedades.length > 0
+                                ? snap.variedades.map((v) => `${v.variedad} ${v.porcentaje}%`).join(', ')
+                                : 'Sin variedades';
+                            return (
+                              <p className="mt-0.5 text-[10px] text-stone-500">
+                                {txt}
+                                {snap.tipoVino ? ` · ${snap.tipoVino}` : ''}
+                              </p>
+                            );
+                          })()}
                         </div>
 
                         <div className="sm:col-span-4">
@@ -1653,13 +1908,22 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                     ))}
                   </div>
 
+                  {volumeValidation.hasBlancoTintoMix && (
+                    <div className="flex items-start gap-2 p-2.5 rounded-lg bg-amber-100/80 border border-amber-300 text-[11px] text-amber-950 font-medium">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        Aviso: esta mezcla combina depósitos de vino <strong>Blanco</strong> y <strong>Tinto</strong>. Confirma que el coupage es intencionado.
+                      </span>
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1 border-t border-indigo-200 tabular-nums">
                     <span className="text-indigo-950 font-semibold">
                       Total de la mezcla:{' '}
                       <strong>
-                        {mezclaComponentes
-                          .reduce((sum, r) => sum + (Number(r.litros) || 0), 0)
-                          .toLocaleString('es-ES')}{' '}
+                        {formatLitersEs(
+                          mezclaComponentes.reduce((sum, r) => sum + (Number(r.litros) || 0), 0)
+                        )}{' '}
                         L
                       </strong>
                     </span>
@@ -1985,11 +2249,14 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                           formData.operacionRealizada === 'Ensamblaje / Coupage' ||
                           d.id !== formData.depositoOrigenId
                       )
-                      .map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.codigo} - {d.nombre} (Capacidad: {d.capacidadLitros}L - Ocupado: {d.litrosActuales}L)
-                        </option>
-                      ))}
+                      .map((d) => {
+                        const litrosEnFecha = getTankLitersAtDate(d, formData.fecha, formSnapshotsAtDate);
+                        return (
+                          <option key={d.id} value={d.id}>
+                            {d.codigo} - {d.nombre} (Capacidad: {d.capacidadLitros.toLocaleString('es-ES')}L - Ocupado: {formatLitersEs(litrosEnFecha)}L)
+                          </option>
+                        );
+                      })}
                   </select>
                 </div>
               )}
@@ -2061,10 +2328,11 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                                   d.id !== formData.depositoOrigenId
                               )
                               .map((d) => {
-                                const libre = Math.max(0, (Number(d.capacidadLitros) || 0) - (Number(d.litrosActuales) || 0));
+                                const ocupEnFecha = getTankLitersAtDate(d, formData.fecha, formSnapshotsAtDate);
+                                const libre = Math.max(0, (Number(d.capacidadLitros) || 0) - ocupEnFecha);
                                 return (
                                   <option key={d.id} value={d.id}>
-                                    {d.codigo} - {d.nombre} (Libre: {libre}L)
+                                    {d.codigo} - {d.nombre} (Libre: {formatLitersEs(libre)}L)
                                   </option>
                                 );
                               })}
@@ -2130,21 +2398,40 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                   </div>
 
                   {(() => {
-                    const origenDep = depositos.find((d) => d.id === formData.depositoOrigenId);
+                    const isMixOp = formData.operacionRealizada === 'Ensamblaje / Coupage';
                     const totalDistrib = multiDestinos.reduce(
                       (sum, r) => sum + (Number(r.cantidadLitros) || 0),
                       0
                     );
-                    const disp = Number(origenDep?.litrosActuales) || 0;
-                    const over = disp > 0 && totalDistrib > disp;
+                    const disp = isMixOp
+                      ? mezclaComponentes
+                          .filter((c) => Boolean(c.depositoId) && Number(c.litros) > 0)
+                          .reduce((sum, c) => sum + Number(c.litros), 0)
+                      : cleanTankLiters(formSnapshotsAtDate.get(formData.depositoOrigenId)?.litros || 0);
+                    const over = totalDistrib > disp + 0.01;
+                    const unused = !over && disp > 0.01 && disp - totalDistrib > 0.01 ? disp - totalDistrib : 0;
                     return (
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1 border-t border-indigo-200 tabular-nums">
                         <span className="text-indigo-950 font-semibold">
-                          Total a trasegar: <strong>{totalDistrib.toLocaleString('es-ES')} L</strong>
+                          Total a trasegar: <strong>{formatLitersEs(totalDistrib)} L</strong>
                         </span>
-                        <span className={over ? 'text-amber-700 font-bold' : 'text-indigo-800'}>
-                          Disponible en {formData.depositoOrigenId}: {disp.toLocaleString('es-ES')} L
-                          {over ? ' (supera el saldo actual)' : ''}
+                        <span
+                          className={
+                            over
+                              ? 'text-rose-700 font-bold'
+                              : unused > 0
+                              ? 'text-amber-700 font-semibold'
+                              : 'text-indigo-800'
+                          }
+                        >
+                          {isMixOp
+                            ? `Total mezcla: ${formatLitersEs(disp)} L`
+                            : `Disponible en ${formData.depositoOrigenId}: ${formatLitersEs(disp)} L`}
+                          {over
+                            ? ` (supera en ${formatLitersEs(totalDistrib - disp)} L)`
+                            : unused > 0
+                            ? ` (sin asignar: ${formatLitersEs(unused)} L)`
+                            : ''}
                         </span>
                       </div>
                     );
@@ -2152,7 +2439,29 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                 </div>
               )}
 
-              {formError && (
+              {volumeValidation.warnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-1">
+                  {volumeValidation.warnings.map((w, i) => (
+                    <div key={i} className="flex items-start gap-2 font-medium">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {volumeValidation.blockingErrors.length > 0 && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs space-y-1">
+                  {volumeValidation.blockingErrors.map((err, i) => (
+                    <div key={i} className="flex items-start gap-2 font-semibold">
+                      <Ban className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <span>{err}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {formError && !volumeValidation.blockingErrors.includes(formError) && (
                 <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium">
                   {formError}
                 </div>
@@ -2168,7 +2477,8 @@ export const ElaboracionView: React.FC<ElaboracionViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 sm:flex-none min-h-[44px] px-5 py-2 bg-rose-900 hover:bg-rose-800 text-white rounded-xl font-medium shadow-sm cursor-pointer"
+                  disabled={volumeValidation.blockingErrors.length > 0}
+                  className="flex-1 sm:flex-none min-h-[44px] px-5 py-2 bg-rose-900 hover:bg-rose-800 disabled:bg-stone-300 disabled:text-stone-500 disabled:cursor-not-allowed text-white rounded-xl font-medium shadow-sm cursor-pointer transition-colors"
                 >
                   {editingElaboracion ? 'Guardar Cambios' : 'Registrar Operación'}
                 </button>
