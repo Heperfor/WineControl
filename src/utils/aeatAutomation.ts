@@ -280,6 +280,15 @@ export const buildAeatProductoFromElaboracion = (
       : el.cantidadLitros
     : el.cantidadLitros;
 
+  const mixTanks =
+    el.mezclaComponentes && el.mezclaComponentes.length > 0
+      ? el.mezclaComponentes.filter((c) => c.depositoId && Number(c.litros) > 0)
+      : [];
+  const originLabel =
+    mixTanks.length > 0
+      ? `Mezcla (${mixTanks.map((c) => c.depositoId).join('+')})`
+      : `Dep. ${el.depositoOrigenId}`;
+
   return {
     id: `AEAT-PE-${el.id}`,
     numeroAsiento,
@@ -290,12 +299,14 @@ export const buildAeatProductoFromElaboracion = (
     regimenFiscal: 'Suspensivo',
     epigrafe: 'V0',
     codigoNc: '220429',
-    denominacionProducto: `Vino ${tipo} (${depOrigen?.vinoNombre || `Dep. ${el.depositoOrigenId}`}) · Añada ${anada}`,
+    denominacionProducto: `Vino ${tipo} (${
+      el.identificacionVino || depOrigen?.vinoNombre || originLabel
+    }) · Añada ${anada}`,
     referenciaInterna: isMerma
       ? el.destinoTipo === 'deposito' && el.depositoDestinoId
-        ? `Dep. ${el.depositoOrigenId} -> ${el.depositoDestinoId} (Merma: ${cantidad} L)`
-        : `Dep. ${el.depositoOrigenId} (Merma: ${cantidad} L)`
-      : `Dep. ${el.depositoOrigenId} -> ${el.depositoDestinoId || el.depositoOrigenId}`,
+        ? `${originLabel} -> ${el.depositoDestinoId} (Merma: ${cantidad} L)`
+        : `${originLabel} (Merma: ${cantidad} L)`
+      : `${originLabel} -> ${el.depositoDestinoId || el.depositoOrigenId}`,
     variedad: vars,
     cantidadProducto: cantidad,
     gradoAlcoholico: grad,

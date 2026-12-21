@@ -233,7 +233,11 @@ export const buildMedioRuralL1SalidaFromElab = (
     outrosDesignacion: 'Merma / Lías',
     outrosCantidade: `${lossLitros} l`,
     graduacionTotal: el.gradoAlcoholico ?? 12.5,
-    observacions: `Dep. ${el.depositoOrigenId} · Añada ${anada} · ${el.operacionRealizada}${
+    observacions: `${
+      el.mezclaComponentes && el.mezclaComponentes.length > 0
+        ? `Mezcla (${el.mezclaComponentes.map((c) => c.depositoId).join('+')})`
+        : `Dep. ${el.depositoOrigenId}`
+    } · Añada ${anada} · ${el.operacionRealizada}${
       el.identificacionVino ? ` · ID: ${el.identificacionVino}` : ''
     }`,
     origenMovimientoId: el.id,
