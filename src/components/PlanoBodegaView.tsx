@@ -298,7 +298,8 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
       capacidadLitros: Math.max(1, editDraft.capacidadLitros),
       litrosActuales: clampedLitros,
       estado: clampedLitros === 0 ? 'Vacío' : editDraft.estado === 'Vacío' ? 'Estabilización / Reposo' : editDraft.estado,
-      vinoNombre: editDraft.vinoNombre,
+      vinoNombre: clampedLitros === 0 ? '' : editDraft.vinoNombre,
+      ...(clampedLitros === 0 ? { variedades: [] } : {}),
       ubicacion: editDraft.ubicacion,
       plano: {
         x: selectedDep.plano?.x ?? 500,
@@ -330,6 +331,7 @@ export const PlanoBodegaView: React.FC<PlanoBodegaViewProps> = ({
     updateDeposito(dep.id, {
       litrosActuales: next,
       estado: next === 0 ? 'Vacío' : dep.estado === 'Vacío' ? 'Estabilización / Reposo' : dep.estado,
+      ...(next === 0 ? { variedades: [], vinoNombre: '' } : {}),
       fechaUltimaOperacion: getLocalIsoDate(),
     });
   };
