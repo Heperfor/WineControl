@@ -426,6 +426,28 @@ const hasAnyMapEntries = (map: DirtyIdsMap): boolean =>
 const sanitizeDepositoNombre = (nombre?: string): string =>
   (nombre || '').replace(/\s*\(Fermentad[oa]r?\)/gi, '').trim();
 
+const cleanTankLiters = (value: number): number => {
+  const num = Number(value) || 0;
+  return num < 0.01 ? 0 : Math.round(num * 100) / 100;
+};
+
+const sanitizeDepositoEmptyState = (dep: Deposito): Deposito => {
+  const litros = cleanTankLiters(dep.litrosActuales);
+  if (litros <= 0) {
+    return {
+      ...dep,
+      litrosActuales: 0,
+      estado: 'Vacío',
+      vinoNombre: '',
+      variedades: [],
+    };
+  }
+  return {
+    ...dep,
+    litrosActuales: litros,
+  };
+};
+
 const buildSerializedSnapshot = (s: WineryDatabaseState): SerializedSnapshot => {
   const toIdMap = <T extends { id: string }>(arr: T[]): Map<string, string> => {
     const map = new Map<string, string>();
@@ -507,7 +529,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return initialDepositos.map((baseDep) => {
         const prev = byNewId.get(baseDep.id);
         if (!prev) return baseDep;
-        return {
+        return sanitizeDepositoEmptyState({
           ...baseDep,
           litrosActuales: Math.min(baseDep.capacidadLitros, prev.litrosActuales),
           estado: prev.litrosActuales === 0 ? 'Vacío' : prev.estado,
@@ -515,13 +537,13 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           variedades: prev.variedades?.length ? prev.variedades : baseDep.variedades,
           ultimaOperacion: prev.ultimaOperacion || baseDep.ultimaOperacion,
           fechaUltimaOperacion: prev.fechaUltimaOperacion || baseDep.fechaUltimaOperacion,
-        };
+        });
       });
     }
 
     return parsed.map((d, idx) => {
       const baseMatch = initialDepositos.find((b) => b.id === d.id);
-      return {
+      return sanitizeDepositoEmptyState({
         ...d,
         nombre: sanitizeDepositoNombre(d.nombre),
         tipoRecipiente: normalizeTipoRecipiente(d.tipoRecipiente),
@@ -536,7 +558,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               ? 'anfora'
               : 'cilindro',
         },
-      };
+      });
     });
   });
 
@@ -938,7 +960,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const normalizedRemoteDepositos = remote.depositos.map((d, idx) => {
         const baseMatch = initialDepositos.find((b) => b.id === d.id);
-        return {
+        return sanitizeDepositoEmptyState({
           ...d,
           nombre: sanitizeDepositoNombre(d.nombre),
           tipoRecipiente: normalizeTipoRecipiente(d.tipoRecipiente),
@@ -952,7 +974,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               ? 'anfora'
               : 'cilindro',
           },
-        };
+        });
       });
 
       const preservedUnsynced: DirtyIdsMap = {};
@@ -1975,22 +1997,23 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const updateDeposito = (id: string, updated: Partial<Deposito>) => {
     const live = getLiveState();
-    const nextDepositos = live.depositos.map((d) =>
-      d.id === id
-        ? {
-            ...d,
-            ...updated,
-            capacidadLitros:
-              updated.capacidadLitros !== undefined
-                ? Number(updated.capacidadLitros) || 0
-                : d.capacidadLitros,
-            litrosActuales:
-              updated.litrosActuales !== undefined
-                ? Number(updated.litrosActuales) || 0
-                : d.litrosActuales,
-          }
-        : d
-    );
+    const nextDepositos = live.depositos.map((d) => {
+      if (d.id !== id) return d;
+      const nextCap =
+        updated.capacidadLitros !== undefined
+          ? Number(updated.capacidadLitros) || 0
+          : d.capacidadLitros;
+      const nextLitros =
+        updated.litrosActuales !== undefined
+          ? cleanTankLiters(Number(updated.litrosActuales) || 0)
+          : cleanTankLiters(d.litrosActuales);
+      return sanitizeDepositoEmptyState({
+        ...d,
+        ...updated,
+        capacidadLitros: nextCap,
+        litrosActuales: nextLitros,
+      });
+    });
     currentStateRef.current = { ...live, depositos: nextDepositos };
     setDepositos(nextDepositos);
   };
@@ -2232,9 +2255,14 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (sign === 1) {
         validMix.forEach((c) => {
           const compDep = currentDepositos.find((cd) => cd.id === c.depositoId);
+          const compLitros = cleanTankLiters(Number(compDep?.litrosActuales) || 0);
+          const compVars =
+            compDep && compLitros > 0
+              ? scaleTankVarietiesForNewLiters(compDep.variedades, compLitros)
+              : undefined;
           incomingBlendVarieties = mergeTransferredVarieties(
             incomingBlendVarieties,
-            compDep?.variedades,
+            compVars,
             elab.porcentajesVariedades,
             Number(c.litros)
           );
@@ -2242,7 +2270,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       return currentDepositos.map((d) => {
-        const currLitros = Number(d.litrosActuales) || 0;
+        const currLitros = cleanTankLiters(Number(d.litrosActuales) || 0);
         const capLitros = Number(d.capacidadLitros) || 0;
         const outFromMix = outByTank.get(d.id) || 0;
         const inFromMix = d.id === targetTankId ? totalMixedLiters : 0;
@@ -2255,8 +2283,8 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const netDelta = inFromMix - outFromMix - mermaHere;
 
         if (sign === 1) {
-          const remainingOwnLiters = Math.max(0, currLitros - outFromMix - mermaHere);
-          const rawNewLitros = Math.max(0, currLitros + netDelta);
+          const remainingOwnLiters = cleanTankLiters(Math.max(0, currLitros - outFromMix - mermaHere));
+          const rawNewLitros = cleanTankLiters(Math.max(0, currLitros + netDelta));
           const newLitros = capLitros > 0 ? Math.min(capLitros, rawNewLitros) : rawNewLitros;
 
           let newVarieties: Deposito['variedades'] = [];
@@ -2291,7 +2319,10 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             newLitros <= 0
               ? ''
               : d.id === targetTankId
-              ? elab.identificacionVino?.trim() || d.vinoNombre || origTankBefore?.vinoNombre || ''
+              ? elab.identificacionVino?.trim() ||
+                (remainingOwnLiters > 0 ? d.vinoNombre : '') ||
+                origTankBefore?.vinoNombre ||
+                ''
               : d.vinoNombre || '';
 
           return {
@@ -2310,22 +2341,28 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         // sign === -1 (reversal)
-        const rawRestored = Math.max(0, currLitros - netDelta);
+        const rawRestored = cleanTankLiters(Math.max(0, currLitros - netDelta));
         const restoredLitros = capLitros > 0 ? Math.min(capLitros, rawRestored) : rawRestored;
+        const baseOwnVars =
+          currLitros > 0 ? scaleTankVarietiesForNewLiters(d.variedades, currLitros) : [];
+        const fallbackSourceVars =
+          elab.porcentajesVariedades && elab.porcentajesVariedades.length > 0
+            ? undefined
+            : targetTankBefore?.variedades;
         const restoredVarieties =
           restoredLitros <= 0
             ? []
             : outFromMix > 0 || mermaHere > 0
             ? scaleTankVarietiesForNewLiters(
                 mergeTransferredVarieties(
-                  d.variedades,
-                  targetTankBefore?.variedades,
+                  baseOwnVars,
+                  fallbackSourceVars,
                   elab.porcentajesVariedades,
                   outFromMix + mermaHere
                 ),
                 restoredLitros
               )
-            : scaleTankVarietiesForNewLiters(d.variedades, restoredLitros);
+            : scaleTankVarietiesForNewLiters(baseOwnVars, restoredLitros);
 
         const restoredVinoNombre =
           restoredLitros <= 0
@@ -2366,14 +2403,14 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       (isTransferOut || isLegacyLossOut ? elab.cantidadLitros : 0) + mermaOut;
 
     return currentDepositos.map((d) => {
-      const currLitros = Number(d.litrosActuales) || 0;
+      const currLitros = cleanTankLiters(Number(d.litrosActuales) || 0);
       const capLitros = Number(d.capacidadLitros) || 0;
 
       if (d.id === elab.depositoOrigenId) {
         if (sign === 1) {
           const newLitros =
             deductedFromOrigin > 0
-              ? Math.max(0, currLitros - deductedFromOrigin)
+              ? cleanTankLiters(Math.max(0, currLitros - deductedFromOrigin))
               : currLitros;
 
           const newVarieties =
@@ -2382,7 +2419,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               : deductedFromOrigin > 0
               ? scaleTankVarietiesForNewLiters(d.variedades, newLitros)
               : d.variedades.length > 0
-              ? d.variedades
+              ? scaleTankVarietiesForNewLiters(d.variedades, newLitros)
               : elab.porcentajesVariedades.map((v) => ({
                   variedad: v.variedad,
                   litros: Math.round((newLitros * v.porcentaje) / 100),
@@ -2431,24 +2468,32 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         // sign === -1 (reversal)
         const restoredLitros =
           deductedFromOrigin > 0
-            ? capLitros > 0
-              ? Math.min(capLitros, currLitros + deductedFromOrigin)
-              : currLitros + deductedFromOrigin
+            ? cleanTankLiters(
+                capLitros > 0
+                  ? Math.min(capLitros, currLitros + deductedFromOrigin)
+                  : currLitros + deductedFromOrigin
+              )
             : currLitros;
+        const baseOwnVars =
+          currLitros > 0 ? scaleTankVarietiesForNewLiters(d.variedades, currLitros) : [];
+        const fallbackSourceVars =
+          elab.porcentajesVariedades && elab.porcentajesVariedades.length > 0
+            ? undefined
+            : destTankBefore?.variedades;
         const restoredVarieties =
           restoredLitros <= 0
             ? []
             : deductedFromOrigin > 0
             ? scaleTankVarietiesForNewLiters(
                 mergeTransferredVarieties(
-                  d.variedades,
-                  destTankBefore?.variedades,
+                  baseOwnVars,
+                  fallbackSourceVars,
                   elab.porcentajesVariedades,
                   deductedFromOrigin
                 ),
                 restoredLitros
               )
-            : d.variedades;
+            : baseOwnVars;
         const restoredVinoNombre =
           restoredLitros <= 0
             ? ''
@@ -2485,11 +2530,18 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       if (isTransferOut && d.id === elab.depositoDestinoId) {
         if (sign === 1) {
-          const addedTotal = currLitros + elab.cantidadLitros;
+          const addedTotal = cleanTankLiters(currLitros + elab.cantidadLitros);
           const newLitros = capLitros > 0 ? Math.min(capLitros, addedTotal) : addedTotal;
+          // Crucial: if destination tank was empty, discard any stale leftover varieties completely
+          const cleanDestBase =
+            currLitros > 0 ? scaleTankVarietiesForNewLiters(d.variedades, currLitros) : [];
+          const cleanOrigVars =
+            origTankBefore && cleanTankLiters(Number(origTankBefore.litrosActuales) || 0) > 0
+              ? origTankBefore.variedades
+              : undefined;
           const newVarieties = mergeTransferredVarieties(
-            d.variedades,
-            origTankBefore?.variedades,
+            cleanDestBase,
+            cleanOrigVars,
             elab.porcentajesVariedades,
             elab.cantidadLitros
           );
@@ -2499,7 +2551,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const destVinoNombre =
             elab.identificacionVino?.trim() ||
             origTankBefore?.vinoNombre?.trim() ||
-            d.vinoNombre ||
+            (currLitros > 0 ? d.vinoNombre : '') ||
             '';
 
           return {
@@ -2515,7 +2567,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         // sign === -1 (reversal)
-        const reducedLitros = Math.max(0, currLitros - elab.cantidadLitros);
+        const reducedLitros = cleanTankLiters(Math.max(0, currLitros - elab.cantidadLitros));
         const reducedVarieties =
           reducedLitros <= 0 ? [] : scaleTankVarietiesForNewLiters(d.variedades, reducedLitros);
         const latest = remainingCtx
@@ -2681,10 +2733,15 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (d.id === newEntrada.depositoDestinoId) {
           const addedLiters = getEntradaLiters(newEntrada);
           const cap = Number(d.capacidadLitros) || 0;
-          const curr = Number(d.litrosActuales) || 0;
-          const newTotalLiters = cap > 0 ? Math.min(cap, curr + addedLiters) : curr + addedLiters;
+          const curr = cleanTankLiters(Number(d.litrosActuales) || 0);
+          const newTotalLiters =
+            cap > 0
+              ? Math.min(cap, cleanTankLiters(curr + addedLiters))
+              : cleanTankLiters(curr + addedLiters);
+          const cleanBaseVars =
+            curr > 0 ? scaleTankVarietiesForNewLiters(d.variedades, curr) : [];
           const updatedVars = adjustTankVarieties(
-            d.variedades,
+            cleanBaseVars,
             newEntrada.desgloseVariedades,
             newEntrada.kgTotales,
             addedLiters,
@@ -2694,9 +2751,9 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ...d,
             litrosActuales: newTotalLiters,
             anoCosecha: newEntrada.anada || d.anoCosecha,
-            vinoNombre: newEntrada.identificacionVino?.trim() || d.vinoNombre || '',
+            vinoNombre: newEntrada.identificacionVino?.trim() || (curr > 0 ? d.vinoNombre : '') || '',
             estado:
-              d.estado === 'Vacío'
+              curr <= 0 || d.estado === 'Vacío'
                 ? ((tipoVinoEntrada === 'Tinto'
                     ? 'Maceración / Vendimia'
                     : 'Fermentación Alcohólica') as Deposito['estado'])
@@ -2872,33 +2929,40 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       nextDepositos = live.depositos.map((d) => {
         if (tankChanged) {
           if (d.id === existing.depositoDestinoId) {
-            const reducedLiters = Math.max(0, (Number(d.litrosActuales) || 0) - oldLiters);
+            const reducedLiters = cleanTankLiters(Math.max(0, (Number(d.litrosActuales) || 0) - oldLiters));
             return {
               ...d,
               litrosActuales: reducedLiters,
-              estado: reducedLiters === 0 ? ('Vacío' as const) : d.estado,
-              vinoNombre: reducedLiters === 0 ? '' : d.vinoNombre,
-              variedades: adjustTankVarieties(
-                d.variedades,
-                existing.desgloseVariedades,
-                existing.kgTotales,
-                oldLiters,
-                -1
-              ),
+              estado: reducedLiters <= 0 ? ('Vacío' as const) : d.estado,
+              vinoNombre: reducedLiters <= 0 ? '' : d.vinoNombre,
+              variedades:
+                reducedLiters <= 0
+                  ? []
+                  : adjustTankVarieties(
+                      d.variedades,
+                      existing.desgloseVariedades,
+                      existing.kgTotales,
+                      oldLiters,
+                      -1
+                    ),
             };
           }
           if (d.id === mergedEntrada.depositoDestinoId) {
+            const currDest = cleanTankLiters(Number(d.litrosActuales) || 0);
             const cap = Number(d.capacidadLitros) || 0;
-            const addedRaw = (Number(d.litrosActuales) || 0) + newLiters;
+            const addedRaw = cleanTankLiters(currDest + newLiters);
             const addedTotal = cap > 0 ? Math.min(cap, addedRaw) : addedRaw;
+            const cleanBaseVars =
+              currDest > 0 ? scaleTankVarietiesForNewLiters(d.variedades, currDest) : [];
             return {
               ...d,
               litrosActuales: addedTotal,
               anoCosecha: mergedEntrada.anada || d.anoCosecha,
-              vinoNombre: mergedEntrada.identificacionVino?.trim() || d.vinoNombre || '',
-              estado: d.estado === 'Vacío' ? ('Fermentación Alcohólica' as const) : d.estado,
+              vinoNombre:
+                mergedEntrada.identificacionVino?.trim() || (currDest > 0 ? d.vinoNombre : '') || '',
+              estado: currDest <= 0 || d.estado === 'Vacío' ? ('Fermentación Alcohólica' as const) : d.estado,
               variedades: adjustTankVarieties(
-                d.variedades,
+                cleanBaseVars,
                 mergedEntrada.desgloseVariedades,
                 mergedEntrada.kgTotales,
                 newLiters,
@@ -2914,7 +2978,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (d.id === mergedEntrada.depositoDestinoId) {
           const delta = newLiters - oldLiters;
           const cap = Number(d.capacidadLitros) || 0;
-          const rawNext = Math.max(0, (Number(d.litrosActuales) || 0) + delta);
+          const rawNext = cleanTankLiters(Math.max(0, (Number(d.litrosActuales) || 0) + delta));
           const nextLiters = cap > 0 ? Math.min(cap, rawNext) : rawNext;
           const afterSub = adjustTankVarieties(
             d.variedades,
@@ -2923,22 +2987,30 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             oldLiters,
             -1
           );
-          const afterAdd = adjustTankVarieties(
-            afterSub,
-            mergedEntrada.desgloseVariedades,
-            mergedEntrada.kgTotales,
-            newLiters,
-            1
-          );
+          const afterAdd =
+            nextLiters <= 0
+              ? []
+              : adjustTankVarieties(
+                  afterSub,
+                  mergedEntrada.desgloseVariedades,
+                  mergedEntrada.kgTotales,
+                  newLiters,
+                  1
+                );
           return {
             ...d,
             litrosActuales: nextLiters,
             anoCosecha: mergedEntrada.anada || d.anoCosecha,
             vinoNombre:
-              nextLiters === 0
+              nextLiters <= 0
                 ? ''
                 : mergedEntrada.identificacionVino?.trim() || d.vinoNombre || '',
-            estado: nextLiters === 0 ? ('Vacío' as const) : d.estado === 'Vacío' ? ('Fermentación Alcohólica' as const) : d.estado,
+            estado:
+              nextLiters <= 0
+                ? ('Vacío' as const)
+                : d.estado === 'Vacío'
+                ? ('Fermentación Alcohólica' as const)
+                : d.estado,
             variedades: afterAdd,
             ultimaOperacion: `Entrada uva vendimia (${mergedEntrada.kgTotales} kg)`,
             fechaUltimaOperacion: mergedEntrada.fecha,
@@ -3093,7 +3165,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const nextDepositos = entrada.depositoDestinoId
       ? live.depositos.map((d) => {
           if (d.id === entrada.depositoDestinoId) {
-            const newLiters = Math.max(0, (Number(d.litrosActuales) || 0) - removedLiters);
+            const newLiters = cleanTankLiters(Math.max(0, (Number(d.litrosActuales) || 0) - removedLiters));
             const latest = recomputeTankLatestOp(
               d.id,
               nextEntradas,
@@ -3104,15 +3176,18 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             return {
               ...d,
               litrosActuales: newLiters,
-              estado: newLiters === 0 ? ('Vacío' as const) : d.estado,
-              vinoNombre: newLiters === 0 ? '' : d.vinoNombre,
-              variedades: adjustTankVarieties(
-                d.variedades,
-                entrada.desgloseVariedades,
-                entrada.kgTotales,
-                removedLiters,
-                -1
-              ),
+              estado: newLiters <= 0 ? ('Vacío' as const) : d.estado,
+              vinoNombre: newLiters <= 0 ? '' : d.vinoNombre,
+              variedades:
+                newLiters <= 0
+                  ? []
+                  : adjustTankVarieties(
+                      d.variedades,
+                      entrada.desgloseVariedades,
+                      entrada.kgTotales,
+                      removedLiters,
+                      -1
+                    ),
               ultimaOperacion: latest.ultimaOperacion,
               fechaUltimaOperacion: latest.fechaUltimaOperacion,
             };
@@ -3210,11 +3285,18 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               litros: Math.round(Number(c.litros) * destRatio * 100) / 100,
             }))
           : undefined;
+      const effectiveOrigenId =
+        scaledMix && scaledMix.length > 0
+          ? scaledMix.some((c) => c.depositoId === base.depositoOrigenId)
+            ? base.depositoOrigenId
+            : scaledMix[0].depositoId
+          : base.depositoOrigenId;
       const newElab: ElaboracionRegistro = {
         ...base,
         id: newId,
+        depositoOrigenId: effectiveOrigenId,
         depositoDestinoId:
-          base.destinoTipo === 'deposito' ? dest.depositoDestinoId : base.depositoOrigenId,
+          base.destinoTipo === 'deposito' ? dest.depositoDestinoId : effectiveOrigenId,
         cantidadLitros: Number(dest.cantidadLitros) || 0,
         mermaLitros: idx === 0 ? base.mermaLitros : undefined,
         mezclaComponentes: scaledMix,
@@ -3614,13 +3696,13 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // 1. Discount liters from origin tank
     const nextDepositos = live.depositos.map((d) => {
       if (d.id === embData.depositoProcedenciaId) {
-        const rest = Math.max(0, (Number(d.litrosActuales) || 0) - embData.cantidadLitros);
+        const rest = cleanTankLiters(Math.max(0, (Number(d.litrosActuales) || 0) - embData.cantidadLitros));
         return {
           ...d,
           litrosActuales: rest,
-          variedades: rest === 0 ? [] : scaleTankVarietiesForNewLiters(d.variedades, rest),
-          vinoNombre: rest === 0 ? '' : embData.identificacionVino?.trim() || d.vinoNombre,
-          estado: rest === 0 ? ('Vacío' as const) : d.estado,
+          variedades: rest <= 0 ? [] : scaleTankVarietiesForNewLiters(d.variedades, rest),
+          vinoNombre: rest <= 0 ? '' : embData.identificacionVino?.trim() || d.vinoNombre,
+          estado: rest <= 0 ? ('Vacío' as const) : d.estado,
           ultimaOperacion: `Embotellado Lote ${embData.lote} (${botellasCalc} bot)`,
           fechaUltimaOperacion: embData.fecha,
         };
@@ -5033,7 +5115,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const rawDeps = Array.isArray(parsed.depositos) ? (parsed.depositos as Deposito[]) : initialDepositos;
       const normalizedDeps = rawDeps.map((d, idx) => {
         const baseMatch = initialDepositos.find((b) => b.id === d.id);
-        return {
+        return sanitizeDepositoEmptyState({
           ...d,
           nombre: sanitizeDepositoNombre(d.nombre),
           tipoRecipiente: normalizeTipoRecipiente(d.tipoRecipiente),
@@ -5047,7 +5129,7 @@ export const WineryProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               ? 'anfora'
               : 'cilindro',
           },
-        };
+        });
       });
 
       const importedState: WineryDatabaseState = {
